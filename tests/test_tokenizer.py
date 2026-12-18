@@ -7,7 +7,6 @@ slots. Our ids must equal its ids for every input.
 Data directory: env var QWEN4_TOKENIZER_DIR (default /home/user/tokenizer/source).
 QWEN4_SLOW=1 runs the large random run (200,000+ strings) and the every-code-point scan.
 """
-import base64
 import glob
 import json
 import os
@@ -183,15 +182,15 @@ def test_no_unicode_normalization(tok, ref):
 def test_lone_surrogates_follow_tiktoken(tok, ref):
     """Lone surrogates have no UTF-8 form. tiktoken (the official tokenizer) replaces them
     with U+FFFD and joins valid surrogate pairs; ours does the same."""
-    cases = {
-        "\ud800": "\ufffd",
-        "a\udc00b": "a\ufffdb",
-        "\udfff\ud800": "\ufffd\ufffd",
-        "\ud83d\ude00": "😀",  # a surrogate pair is one real character
-        "x \ud83d\ude00 \ud83d": "x 😀 \ufffd",
-        "<|im_start|>\ud800<|im_end|>": "<|im_start|>\ufffd<|im_end|>",
-    }
-    for text, cleaned in cases.items():
+    cases = [
+        ("\ud800", "\ufffd"),
+        ("a\udc00b", "a\ufffdb"),
+        ("\udfff\ud800", "\ufffd\ufffd"),  # wrong order: two lone surrogates
+        ("\ud83d\ude00", "😀"),  # a valid surrogate pair is one real character
+        ("x \ud83d\ude00 \ud83d", "x 😀 \ufffd"),
+        ("<|im_start|>\ud800<|im_end|>", "<|im_start|>\ufffd<|im_end|>"),
+    ]
+    for text, cleaned in cases:
         for allow in (False, True):
             ids = tok.encode(text, allow_special=allow)
             assert ids == ref_encode(ref, text, allow)
