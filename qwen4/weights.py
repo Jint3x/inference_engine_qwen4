@@ -157,3 +157,31 @@ class WeightStore:
         for key, (count, nbytes) in sorted(groups.items()):
             lines.append(f"  {key:32} {count:4} tensors {nbytes / 1e9:8.3f} GB")
         return "\n".join(lines)
+
+
+class OnDemandWeights:
+    """The WeightStore interface (`get`, `rows`, `expert`) with nothing loaded up front.
+
+    Each tensor is dequantized straight from the memory map the first time it is
+    asked for and then kept (`cache=True`) or dropped. Meant for tests and tools
+    that touch only a few tensors; the engine itself uses WeightStore.
+    """
+
+    def __init__(self, model, cache: bool = True):
+        self.model = model
+        self.cache: dict[str, np.ndarray] | None = {} if cache else None
+
+    def get(self, name: str) -> np.ndarray:
+        if self.cache is not None and name in self.cache:
+            return self.cache[name]
+        w = dequant.dequantize_tensor(self.model, name)
+        if self.cache is not None:
+            self.cache[name] = w
+        return w
+
+    def rows(self, name: str, ids) -> np.ndarray:
+        t = self.model.tensors[name]
+        return dequant.take_rows(self.model.raw(name), t.type_name, t.dims, ids)
+
+    def expert(self, name: str, e: int) -> np.ndarray:
+        return dequant.expert(self.model, name, e)
