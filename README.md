@@ -16,7 +16,7 @@ A from-scratch inference engine that runs **Qwen4-35B-A3B** on a **CPU**.
 | CPU | 4 vCPUs, Intel Xeon @ 2.3 GHz, AVX-512 (incl. VNNI, BF16) |
 | RAM | 15.7 GB |
 | Disk | ~60 GB free before the model download, ~26 GB after |
-| Storage | virtio-blk virtual disk (Firecracker microVM), measured ~3 GB/s reads |
+| Storage | virtio-blk virtual disk (Firecracker microVM): ~3 GB/s for data the host has cached, only ~27 MB/s for data never read before |
 
 ## Model
 
@@ -25,7 +25,7 @@ A from-scratch inference engine that runs **Qwen4-35B-A3B** on a **CPU**.
 - Mixture-of-Experts with 40 layers and a hidden size of 2048.
 - 256 routed experts per layer, with 8 used per token, plus 1 shared expert.
 - Hybrid attention: 3 Gated DeltaNet (linear attention) layers, then 1 Qwen Sparse Attention layer, repeated 10 times.
-- An n-gram embedding table (the "engram") at layer 2.
+- An n-gram embedding table (the "engram") in the second layer (index 1 when counting from 0; Hugging Face's config counts from 1 and says 2).
 - About 3B parameters are active per token; about 57B are stored.
 
 ### Checkpoint: `ggml-org/Qwen4-35B-A3B-GGUF`, Q4_K_M
@@ -68,13 +68,48 @@ The GGUF architecture name is `qwen4exp`. llama.cpp's converter reshaped some te
 
 The engine follows the GGUF layout. The reference for the model math is Qwen4's implementation in Hugging Face `transformers` (`models/qwen4_moe/modeling_qwen4_moe.py`, transformers 5.27.1).
 
+### How the GGUF differs from the Hugging Face weights
+
+Found in llama.cpp's converter and graph code (`conversion/qwen.py`, `conversion/qwen4exp.py`, `src/models/qwen4exp.cpp`) and confirmed by our tests against `transformers`:
+
+- **Norm weights already include Hugging Face's `+1`.** HF computes `norm(x) · (1 + w)`; the GGUF stores `1 + w`, so the engine computes `norm(x) · w`. This holds for every `*norm.weight` except `ssm_norm` (DeltaNet's gated output norm), which is stored plain.
+- `hc_*_down_inject` = the 256 rows of the mix-down weight followed by the 4 rows of the inject weight.
+- DeltaNet: `attn_qkv_gate` = [q, k, v, z]; `ssm_beta_alpha` = [b, a]; `ssm_a` = −exp(A_log); the 32 value heads are reordered so value head j uses key head j mod 16. Its output gate is a **sigmoid**, not SiLU.
+- Attention: `attn_q` holds [q | gate] per head; the indexer's projection is split into `q_proj` (512 rows) and `k_proj` (128 rows).
+- The engram uses end-of-sequence id 248044, and its hash constants equal the GGUF metadata.
+
+## Code
+
+| File | What it does |
+|---|---|
+| `qwen4/chat_template.py` | Chat template, as protocol segments (special tokens allowed) and data segments (not allowed) |
+| `qwen4/tokenizer.py` | Byte-level BPE encoder and decoder; `StreamDecoder` for streaming text |
+| `qwen4/config.py` | Hard-coded hyperparameters, checked against the GGUF metadata |
+| `qwen4/gguf.py` | Tiny GGUF parser: tensor name → shard, offset, type, shape |
+| `qwen4/dequant.py` | Dequantizers for F32, F16, BF16, Q8_0, Q4_K, IQ4_NL |
+| `qwen4/weights.py` | `WeightStore` (RAM budget) and `OnDemandWeights` (for tests) |
+| `qwen4/layers.py` | RMSNorm, hyper-connections, MoE router and experts |
+| `qwen4/deltanet.py` | Gated DeltaNet with its conv and recurrent state |
+| `qwen4/attention.py` | Qwen Sparse Attention: partial RoPE, indexer, token selection, KV cache |
+| `qwen4/ple.py` | Engram (per-layer n-gram embedding) |
+| `qwen4/model.py` | Embedding, the 40-layer forward pass, output head, model cache |
+| `qwen4/generate.py` | Sampling (greedy, temperature, top-p), generation loop, command line |
+
+Run it:
+
+```bash
+python3 -m qwen4.generate "What is the capital of France? Answer in one short sentence."
+```
+
+Tests: `python3 -m pytest -q` from the repo root. Tests that compare against `transformers` need `torch` (CPU) and `transformers` 5.27.1, and skip without them.
+
 ## Tokenizer
 
 These requirements come from the model's own tokenizer files, and we have verified them:
 
 - **Type:** byte-level BPE in tiktoken format.
   - 248,044 base tokens plus 276 special slots, 248,320 in total.
-  - Ids 0–255 are the raw bytes.
+  - Ids 0–255 are the 256 single bytes, in GPT-2's byte-to-character order (byte 0x00 is id 188, not 0).
   - No normalization and no BOS token.
 - **Pre-tokenization regex** (needs the `regex` package):
 
