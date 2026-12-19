@@ -134,6 +134,12 @@ class WeightStore:
             raise ValueError(f"{name} is not a routed expert tensor")
         return dequant.expert(self.model, name, e)
 
+    def expert_raw(self, name: str, e: int) -> tuple[memoryview, str, tuple[int, int]]:
+        """Raw quantized bytes of routed expert `e`: (raw_bytes, type_name, (n_rows, cols))."""
+        if kind(name) != "routed_expert":
+            raise ValueError(f"{name} is not a routed expert tensor")
+        return _expert_raw(self.model, name, e)
+
     @property
     def resident_bytes(self) -> int:
         return sum(w.nbytes for w in self.resident.values())
@@ -157,6 +163,19 @@ class WeightStore:
         for key, (count, nbytes) in sorted(groups.items()):
             lines.append(f"  {key:32} {count:4} tensors {nbytes / 1e9:8.3f} GB")
         return "\n".join(lines)
+
+
+def _expert_raw(model, name: str, e: int) -> tuple[memoryview, str, tuple[int, int]]:
+    """Zero-copy byte slice of expert `e` out of a 3-D expert tensor."""
+    t = model.tensors[name]
+    if len(t.dims) != 3:
+        raise ValueError(f"{name} has dims {t.dims}; expert_raw() needs a 3-D expert tensor")
+    cols, n_rows, n_experts = t.dims
+    if not 0 <= e < n_experts:
+        raise IndexError(f"expert {e} out of range for {name} ({n_experts} experts)")
+    nb = dequant.row_nbytes(t.type_name, cols) * n_rows
+    assert nb * n_experts == t.nbytes, name
+    return model.raw(name)[e * nb:(e + 1) * nb], t.type_name, (n_rows, cols)
 
 
 class OnDemandWeights:
@@ -185,3 +204,6 @@ class OnDemandWeights:
 
     def expert(self, name: str, e: int) -> np.ndarray:
         return dequant.expert(self.model, name, e)
+
+    def expert_raw(self, name: str, e: int) -> tuple[memoryview, str, tuple[int, int]]:
+        return _expert_raw(self.model, name, e)

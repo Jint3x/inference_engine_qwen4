@@ -1,0 +1,316 @@
+"""Compiled quantized Q4_K x Q8_K kernels with runtime CPU ISA dispatch.
+
+Directory layout (extensible for future CPU ISAs such as ARM NEON or x86 AMX):
+    common.h           Shared Q4_K / Q8_K block layouts and backend vtable
+    dispatch.c         Runtime CPU feature detection and public C entry points
+    x86_avx512_vnni.c  AVX-512 VNNI (vpdpbusd) backend
+    x86_avx512.c       AVX-512 BW (vpmaddubsw + vpmaddwd) backend
+    x86_avx2.c         AVX2 + FMA + F16C backend
+    scalar.c           Portable scalar fallback
+
+The shared library `_kernels.so` is compiled lazily on first import (or via
+`build()`) and cached on disk; it rebuilds automatically whenever any C/H
+source file is newer than the cached binary.
+"""
+from __future__ import annotations
+
+import ctypes
+import os
+import platform
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+import numpy as np
+
+QK_K = 256
+Q4_K_BLOCK_BYTES = 144
+
+_DIR = Path(__file__).resolve().parent
+_LIB_PATH = _DIR / "_kernels.so"
+
+_COMMON_HEADERS = ("common.h",)
+_BASE_SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("dispatch.c", ()),
+    ("scalar.c", ()),
+)
+_X86_64_SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("x86_avx2.c", ("-mavx2", "-mfma", "-mf16c")),
+    ("x86_avx512.c", ("-mavx512f", "-mavx512bw", "-mavx512vl", "-mfma", "-mf16c")),
+    ("x86_avx512_vnni.c", ("-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512vnni", "-mfma", "-mf16c")),
+)
+
+_lib: ctypes.CDLL | None = None
+_load_attempted: bool = False
+_load_error: str | None = None
+
+
+def _is_x86_64() -> bool:
+    return platform.machine().lower() in ("x86_64", "amd64")
+
+
+def _source_specs() -> tuple[tuple[str, tuple[str, ...]], ...]:
+    if _is_x86_64():
+        return _BASE_SOURCES + _X86_64_SOURCES
+    return _BASE_SOURCES
+
+
+def _all_inputs() -> list[Path]:
+    files = [_DIR / h for h in _COMMON_HEADERS]
+    files.extend(_DIR / src for src, _ in _source_specs())
+    return files
+
+
+def _needs_rebuild() -> bool:
+    if not _LIB_PATH.exists():
+        return True
+    lib_mtime = _LIB_PATH.stat().st_mtime
+    return any(p.stat().st_mtime > lib_mtime for p in _all_inputs())
+
+
+def build(force: bool = False) -> Path:
+    """Compile `_kernels.so` if missing or stale (or always when `force=True`)."""
+    if not force and not _needs_rebuild():
+        return _LIB_PATH
+
+    cc = os.environ.get("CC") or shutil.which("gcc") or shutil.which("cc")
+    if not cc:
+        raise RuntimeError("No C compiler (gcc/cc) found to build qwen4 native kernels")
+
+    specs = _source_specs()
+    base_flags = ["-O3", "-fPIC", "-Wall", "-Wextra", "-Wno-unused-function", f"-I{_DIR}"]
+
+    with tempfile.TemporaryDirectory(prefix="qwen4_kernels_") as tmp:
+        tmp_path = Path(tmp)
+        objs: list[str] = []
+        for src_name, isa_flags in specs:
+            obj_path = tmp_path / (Path(src_name).stem + ".o")
+            cmd = [cc, *base_flags, *isa_flags, "-c", str(_DIR / src_name), "-o", str(obj_path)]
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"Failed to compile {src_name} ({' '.join(cmd)}):\n{proc.stderr}"
+                )
+            objs.append(str(obj_path))
+
+        # Write to a temp file in the destination directory and replace atomically.
+        fd, staged_name = tempfile.mkstemp(prefix="_kernels.", suffix=".so.tmp", dir=str(_DIR))
+        os.close(fd)
+        try:
+            link_cmd = [cc, "-shared", "-O3", *objs, "-lm", "-o", staged_name]
+            proc = subprocess.run(link_cmd, capture_output=True, text=True)
+            if proc.returncode != 0:
+                raise RuntimeError(f"Failed to link _kernels.so:\n{proc.stderr}")
+            os.replace(staged_name, _LIB_PATH)
+        except BaseException:
+            if os.path.exists(staged_name):
+                os.unlink(staged_name)
+            raise
+
+    return _LIB_PATH
+
+
+def _configure_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
+    c_void_p = ctypes.c_void_p
+    c_int = ctypes.c_int
+    c_char_p = ctypes.c_char_p
+
+    lib.qwen4_active_isa.argtypes = []
+    lib.qwen4_active_isa.restype = c_char_p
+
+    lib.qwen4_available_isas.argtypes = []
+    lib.qwen4_available_isas.restype = c_char_p
+
+    lib.qwen4_compiled_isas.argtypes = []
+    lib.qwen4_compiled_isas.restype = c_char_p
+
+    lib.qwen4_set_isa.argtypes = [c_char_p]
+    lib.qwen4_set_isa.restype = c_int
+
+    lib.qwen4_q4_k_matmul_f32.argtypes = [c_void_p, c_void_p, c_void_p, c_int, c_int, c_int]
+    lib.qwen4_q4_k_matmul_f32.restype = None
+
+    lib.qwen4_swiglu_q4_k.argtypes = [
+        c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_int, c_int, c_int
+    ]
+    lib.qwen4_swiglu_q4_k.restype = None
+
+    return lib
+
+
+def _load() -> ctypes.CDLL | None:
+    global _lib, _load_attempted, _load_error
+    if _lib is not None:
+        return _lib
+    if _load_attempted:
+        return None
+    _load_attempted = True
+    try:
+        path = build(force=False)
+        _lib = _configure_lib(ctypes.CDLL(str(path)))
+        _load_error = None
+    except Exception as exc:
+        _lib = None
+        _load_error = str(exc)
+    return _lib
+
+
+def is_available() -> bool:
+    """True when the native kernel library is built and loaded."""
+    return _load() is not None
+
+
+def load_error() -> str | None:
+    """Reason the native library could not be loaded, or None if available."""
+    _load()
+    return _load_error
+
+
+def active_isa() -> str | None:
+    """Name of the currently selected kernel backend (e.g. 'avx512_vnni', 'avx512', 'avx2', 'scalar')."""
+    lib = _load()
+    return lib.qwen4_active_isa().decode("ascii") if lib is not None else None
+
+
+def available_isas() -> tuple[str, ...]:
+    """Backends both compiled into `_kernels.so` and supported by this CPU."""
+    lib = _load()
+    if lib is None:
+        return ()
+    raw = lib.qwen4_available_isas().decode("ascii")
+    return tuple(s for s in raw.split(",") if s)
+
+
+def compiled_isas() -> tuple[str, ...]:
+    """Backends compiled into `_kernels.so` (including ones this CPU may not support)."""
+    lib = _load()
+    if lib is None:
+        return ()
+    raw = lib.qwen4_compiled_isas().decode("ascii")
+    return tuple(s for s in raw.split(",") if s)
+
+
+def set_isa(name: str) -> str:
+    """Switch the active backend ('auto' or any name in `available_isas()`)."""
+    lib = _load()
+    if lib is None:
+        raise RuntimeError(f"Native kernels unavailable: {_load_error}")
+    rc = lib.qwen4_set_isa(name.encode("ascii"))
+    if rc != 0:
+        raise ValueError(f"ISA {name!r} is not supported on this CPU (available: {available_isas()})")
+    return lib.qwen4_active_isa().decode("ascii")
+
+
+def _as_u8_view(raw, expected_nbytes: int, label: str) -> np.ndarray:
+    """Zero-copy contiguous uint8 view of raw quantized weight bytes."""
+    if isinstance(raw, np.ndarray) and raw.dtype == np.uint8 and raw.flags.c_contiguous:
+        arr = raw.reshape(-1)
+    else:
+        mv = memoryview(raw).cast("B")
+        arr = np.frombuffer(mv, dtype=np.uint8)
+    if arr.nbytes != expected_nbytes:
+        raise ValueError(f"{label}: expected {expected_nbytes} bytes of Q4_K data, got {arr.nbytes}")
+    return arr
+
+
+def q4_k_matmul(x: np.ndarray, w_q4k, out_features: int, in_features: int) -> np.ndarray:
+    """Compute x (..., K) @ W(M, K).T directly on raw Q4_K bytes via Q8_K activation quantization."""
+    lib = _load()
+    if lib is None:
+        raise RuntimeError(f"Native kernels unavailable: {_load_error}")
+    if in_features <= 0 or in_features % QK_K != 0:
+        raise ValueError(f"in_features ({in_features}) must be a positive multiple of {QK_K}")
+    if out_features <= 0:
+        raise ValueError(f"out_features ({out_features}) must be positive")
+
+    x_arr = np.ascontiguousarray(x, dtype=np.float32)
+    squeeze = x_arr.ndim == 1
+    if squeeze:
+        x_2d = x_arr[None, :]
+    elif x_arr.ndim == 2:
+        x_2d = x_arr
+    else:
+        raise ValueError(f"x must be 1-D or 2-D, got shape {x_arr.shape}")
+    if x_2d.shape[1] != in_features:
+        raise ValueError(f"x last dim {x_2d.shape[1]} != in_features {in_features}")
+
+    expected_bytes = out_features * (in_features // QK_K) * Q4_K_BLOCK_BYTES
+    w_arr = _as_u8_view(w_q4k, expected_bytes, "w_q4k")
+
+    t = x_2d.shape[0]
+    out = np.empty((t, out_features), dtype=np.float32)
+    if t > 0:
+        lib.qwen4_q4_k_matmul_f32(
+            w_arr.ctypes.data,
+            x_2d.ctypes.data,
+            out.ctypes.data,
+            t,
+            out_features,
+            in_features,
+        )
+    return out[0] if squeeze else out
+
+
+def swiglu_q4_k(x: np.ndarray, w_gate, w_up, w_down,
+                inter_dim: int, hidden_dim: int) -> np.ndarray:
+    """Fused Q4_K SwiGLU expert: down(silu(gate(x)) * up(x)).
+
+    Quantizes x (T, hidden_dim) to Q8_K once for both gate and up projections,
+    applies silu(gate) * up in C, quantizes the intermediate (T, inter_dim) to
+    Q8_K once, and computes down directly against Q4_K bytes.
+    """
+    lib = _load()
+    if lib is None:
+        raise RuntimeError(f"Native kernels unavailable: {_load_error}")
+    if hidden_dim <= 0 or hidden_dim % QK_K != 0:
+        raise ValueError(f"hidden_dim ({hidden_dim}) must be a positive multiple of {QK_K}")
+    if inter_dim <= 0 or inter_dim % QK_K != 0:
+        raise ValueError(f"inter_dim ({inter_dim}) must be a positive multiple of {QK_K}")
+
+    x_arr = np.ascontiguousarray(x, dtype=np.float32)
+    squeeze = x_arr.ndim == 1
+    if squeeze:
+        x_2d = x_arr[None, :]
+    elif x_arr.ndim == 2:
+        x_2d = x_arr
+    else:
+        raise ValueError(f"x must be 1-D or 2-D, got shape {x_arr.shape}")
+    if x_2d.shape[1] != hidden_dim:
+        raise ValueError(f"x last dim {x_2d.shape[1]} != hidden_dim {hidden_dim}")
+
+    gate_up_bytes = inter_dim * (hidden_dim // QK_K) * Q4_K_BLOCK_BYTES
+    down_bytes = hidden_dim * (inter_dim // QK_K) * Q4_K_BLOCK_BYTES
+    g_arr = _as_u8_view(w_gate, gate_up_bytes, "w_gate")
+    u_arr = _as_u8_view(w_up, gate_up_bytes, "w_up")
+    d_arr = _as_u8_view(w_down, down_bytes, "w_down")
+
+    t = x_2d.shape[0]
+    out = np.empty((t, hidden_dim), dtype=np.float32)
+    if t > 0:
+        lib.qwen4_swiglu_q4_k(
+            x_2d.ctypes.data,
+            g_arr.ctypes.data,
+            u_arr.ctypes.data,
+            d_arr.ctypes.data,
+            out.ctypes.data,
+            t,
+            inter_dim,
+            hidden_dim,
+        )
+    return out[0] if squeeze else out
+
+
+__all__ = [
+    "QK_K",
+    "Q4_K_BLOCK_BYTES",
+    "active_isa",
+    "available_isas",
+    "build",
+    "compiled_isas",
+    "is_available",
+    "load_error",
+    "q4_k_matmul",
+    "set_isa",
+    "swiglu_q4_k",
+]

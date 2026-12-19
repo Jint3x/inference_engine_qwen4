@@ -200,14 +200,44 @@ def swiglu(x: np.ndarray, gate_w: np.ndarray, up_w: np.ndarray, down_w: np.ndarr
     return linear(silu(linear(x, gate_w)) * linear(x, up_w), down_w)
 
 
-def moe_block(x: np.ndarray, layer: int, weights, top_k: int = 8, norm_topk: bool = True) -> np.ndarray:
+def _try_swiglu_q4_k(x: np.ndarray, p: str, e: int, weights) -> np.ndarray | None:
+    """Run the fused Q4_K expert kernel if raw Q4_K bytes and native kernels are available."""
+    import os
+    if os.environ.get("QWEN4_DISABLE_KERNELS") == "1":
+        return None
+    expert_raw = getattr(weights, "expert_raw", None)
+    if expert_raw is None:
+        return None
+    from . import kernels
+    if not kernels.is_available():
+        return None
+    g_raw, g_type, g_shape = expert_raw(p + "ffn_gate_exps.weight", e)
+    if g_type != "Q4_K":
+        return None
+    u_raw, u_type, u_shape = expert_raw(p + "ffn_up_exps.weight", e)
+    d_raw, d_type, d_shape = expert_raw(p + "ffn_down_exps.weight", e)
+    if u_type != "Q4_K" or d_type != "Q4_K":
+        return None
+    inter_dim, hidden_dim = g_shape
+    if u_shape != (inter_dim, hidden_dim) or d_shape != (hidden_dim, inter_dim):
+        return None
+    if hidden_dim % kernels.QK_K or inter_dim % kernels.QK_K:
+        return None
+    return kernels.swiglu_q4_k(x, g_raw, u_raw, d_raw, inter_dim, hidden_dim)
+
+
+def moe_block(x: np.ndarray, layer: int, weights, top_k: int = 8, norm_topk: bool = True,
+              use_kernels: bool = True) -> np.ndarray:
     """HF `Qwen4MoeTextSparseMoeBlock` for T tokens: 8 routed experts + 1 gated shared expert.
 
     `weights` hands out float32 arrays: `.get(name)` for dense tensors and
     `.expert(name, e)` for one routed expert (a WeightStore, or OnDemandWeights).
+    When `weights` also exposes `.expert_raw(name, e)` with Q4_K bytes and the
+    compiled kernels are available, routed experts run through the fused Q4_K x Q8_K
+    kernel without materializing float32 weight matrices.
 
     Tokens are grouped by expert, so each chosen expert's three matrices are read
-    (and dequantized) once per call, however many tokens chose it.
+    once per call, however many tokens chose it.
     """
     p = f"blk.{layer}."
     x = np.asarray(x, dtype=F32)
@@ -223,11 +253,15 @@ def moe_block(x: np.ndarray, layer: int, weights, top_k: int = 8, norm_topk: boo
 
     out = np.zeros_like(x)
     for e in np.unique(idx):                                     # each chosen expert once
+        ei = int(e)
         tok, slot = np.nonzero(idx == e)                         # which tokens picked e, at which rank
-        y = swiglu(x[tok],
-                   weights.expert(p + "ffn_gate_exps.weight", int(e)),
-                   weights.expert(p + "ffn_up_exps.weight", int(e)),
-                   weights.expert(p + "ffn_down_exps.weight", int(e)))
+        xt = x[tok]
+        y = _try_swiglu_q4_k(xt, p, ei, weights) if use_kernels else None
+        if y is None:
+            y = swiglu(xt,
+                       weights.expert(p + "ffn_gate_exps.weight", ei),
+                       weights.expert(p + "ffn_up_exps.weight", ei),
+                       weights.expert(p + "ffn_down_exps.weight", ei))
         # a token appears at most once per expert (top-k ids are distinct), so += is safe
         out[tok] += y * w[tok, slot][:, None]
     return out + shared
