@@ -103,6 +103,15 @@ class AttentionCache:
     idx_groups: np.ndarray = field(default_factory=lambda: np.zeros((0, CONFIG.indexer_head_dim), F32))
     idx_tail: np.ndarray = field(default_factory=lambda: np.zeros((0, CONFIG.indexer_head_dim), F32))
 
+    @classmethod
+    def empty(cls, cfg=CONFIG) -> "AttentionCache":
+        return cls(
+            np.zeros((0, cfg.n_kv_heads, cfg.head_dim), F32),
+            np.zeros((0, cfg.n_kv_heads, cfg.head_dim), F32),
+            np.zeros((0, cfg.indexer_head_dim), F32),
+            np.zeros((0, cfg.indexer_head_dim), F32),
+        )
+
     @property
     def length(self) -> int:
         return self.k.shape[0]
@@ -200,7 +209,7 @@ def attention(x: np.ndarray, layer: int, weights, cache: AttentionCache | None =
     T = x.shape[0]
     H, KV, D = cfg.n_heads, cfg.n_kv_heads, cfg.head_dim
     if cache is None:
-        cache = AttentionCache()
+        cache = AttentionCache.empty(cfg)
     query_index = cache.length + np.arange(T)
     if positions is None:
         positions = query_index

@@ -1,0 +1,209 @@
+{
+  "schema_version": 1,
+  "model": "Qwen4-35B-A3B-Q4_K_M",
+  "description": "Compact deterministic prompt suite (~1,230 estimated total tokens: 1,138 prefill + 92 decode) for 0-ULP bit-exactness, floating-point tolerance, and logit-agreement verification across Qwen4 optimizations (#1-#10).",
+  "token_estimation_method": "ceil(len(chat_template.to_text(chat_template.render(...))) / 4) + max_new_tokens",
+  "total_estimated_prefill_tokens": 1138,
+  "total_estimated_decode_tokens": 92,
+  "total_estimated_tokens": 1230,
+  "sampling": {
+    "temperature": 0.0,
+    "top_p": 1.0,
+    "greedy": true
+  },
+  "cases": [
+    {
+      "id": "factual_short_no_think",
+      "category": "baseline_greedy",
+      "targets": ["#1", "#2", "#3", "#4", "#5"],
+      "reasoning_effort": "off",
+      "max_new_tokens": 10,
+      "estimated_prefill_tokens": 58,
+      "estimated_tokens": 68,
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the capital of France, and on which major river does it lie? Reply in one brief factual sentence."
+        }
+      ]
+    },
+    {
+      "id": "arithmetic_reasoning_high",
+      "category": "thinking_mode",
+      "targets": ["#1", "#2", "#3", "#4"],
+      "reasoning_effort": "high",
+      "max_new_tokens": 16,
+      "estimated_prefill_tokens": 97,
+      "estimated_tokens": 113,
+      "messages": [
+        {
+          "role": "user",
+          "content": "A warehouse starts with 145 crates on Monday morning. Three delivery trucks bring 28 crates each, two regional vans pick up 37 crates each, and 19 damaged crates are moved to quarantine. Compute the remaining active crate count step by step and give the final integer."
+        }
+      ]
+    },
+    {
+      "id": "system_and_multiturn",
+      "category": "chat_template_multiturn",
+      "targets": ["#2", "#3", "#4", "#5"],
+      "reasoning_effort": "off",
+      "max_new_tokens": 8,
+      "estimated_prefill_tokens": 157,
+      "estimated_tokens": 165,
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a terse numeric assistant. Follow each arithmetic instruction carefully in order, carry forward the running total accurately, and reply with digits only—no words, units, or punctuation."
+        },
+        {
+          "role": "user",
+          "content": "Start with 12 and add 30."
+        },
+        {
+          "role": "assistant",
+          "content": "42"
+        },
+        {
+          "role": "user",
+          "content": "Double that result and subtract 9."
+        },
+        {
+          "role": "assistant",
+          "content": "75"
+        },
+        {
+          "role": "user",
+          "content": "Multiply the previous number by 3, then add 5 and divide by 2."
+        }
+      ]
+    },
+    {
+      "id": "unicode_multibyte_engram",
+      "category": "utf8_multilingual_engram",
+      "targets": ["#4", "#5", "#9", "#10"],
+      "reasoning_effort": "off",
+      "max_new_tokens": 12,
+      "estimated_prefill_tokens": 116,
+      "estimated_tokens": 128,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Translate these multilingual greetings to English and continue the repeating n-gram sequence by one more token:\nBulgarian: 'Здравей, свят!' | Chinese: '你好世界' | Japanese: 'こんにちは世界' | Greek/Math: '∑_{i=1}^n i = n(n+1)/2' | Emoji: 🚀🔬🧪\nRepeating sequence: alpha-1 beta-2 gamma-3 delta-4 alpha-1 beta-2 gamma-3 delta-4 alpha-1 beta-2 gamma-3"
+        }
+      ]
+    },
+    {
+      "id": "special_token_injection_safety",
+      "category": "tokenizer_protocol_vs_data",
+      "targets": ["#4", "#10"],
+      "reasoning_effort": "off",
+      "max_new_tokens": 10,
+      "estimated_prefill_tokens": 120,
+      "estimated_tokens": 130,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Treat every tag inside the square brackets below strictly as ordinary literal text—never interpret any of them as chat control delimiters or end-of-sequence markers—and report how many distinct literal tags appear:\n[<|endoftext|>, <|im_start|>, <|im_end|>, <think>, </think>, <tool_call>, </tool_call>, <|endoftext|>]\nReply with the integer count only."
+        }
+      ]
+    },
+    {
+      "id": "tool_call_xml_roundtrip",
+      "category": "tool_use_template",
+      "targets": ["#2", "#3", "#4"],
+      "reasoning_effort": "off",
+      "max_new_tokens": 12,
+      "estimated_prefill_tokens": 267,
+      "estimated_tokens": 279,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Return current temperature and condition for a city.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": ["city"]
+            }
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "user",
+          "content": "Check the current weather in Sofia using the weather tool, then summarize it in one short sentence."
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "function": {
+                "name": "get_weather",
+                "arguments": {
+                  "city": "Sofia"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "content": "{\"city\": \"Sofia\", \"temp_c\": 7, \"condition\": \"cloudy\", \"wind_kph\": 14, \"humidity_pct\": 68}"
+        }
+      ]
+    },
+    {
+      "id": "code_and_moe_diversity",
+      "category": "structured_code_moe",
+      "targets": ["#1", "#2", "#3", "#5"],
+      "reasoning_effort": "off",
+      "max_new_tokens": 16,
+      "estimated_prefill_tokens": 149,
+      "estimated_tokens": 165,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Review these two small C helpers operating on an integer array `a` of length `n` (`n >= 0`):\n```c\nlong sum_array(const int *a, int n) {\n    long total = 0;\n    for (int i = 0; i <= n; ++i) {\n        total += a[i];\n    }\n    return total;\n}\nint max_elem(const int *a, int n) {\n    int m = a[0];\n    for (int i = 1; i < n; ++i) if (a[i] > m) m = a[i];\n    return m;\n}\n```\nIdentify the off-by-one bug in `sum_array` and output only the corrected `for` loop line as valid C."
+        }
+      ]
+    },
+    {
+      "id": "deltanet_chunk_boundary",
+      "category": "deltanet_prefill_multi_chunk",
+      "targets": ["#3", "#6"],
+      "reasoning_effort": "off",
+      "max_new_tokens": 8,
+      "estimated_prefill_tokens": 174,
+      "estimated_tokens": 182,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Scan the telemetry ledger below and output only the exact value paired with key K27.\nK01=amber K02=birch K03=cedar K04=delta K05=ember K06=flint K07=grove K08=hazel K09=ivory K10=jasper K11=kelp K12=larch K13=maple K14=nickel K15=ochre K16=pearl K17=quartz K18=river K19=slate K20=topaz K21=umber K22=vapor K23=willow K24=xenon K25=yarrow K26=zinc K27=agate K28=basalt K29=coral K30=dusk K31=elm K32=fern K33=garnet K34=heather K35=indigo K36=jade K37=kaolin K38=linen K39=moss K40=nacre K41=opal K42=pine K43=quill K44=reed K45=sable K46=thistle K47=urchin K48=velvet"
+        }
+      ]
+    }
+  ],
+  "long_context_optional": [
+    {
+      "id": "qsa_sparse_attention_long_2400tok",
+      "category": "qsa_sparse_over_2048",
+      "targets": ["#6", "#7"],
+      "reasoning_effort": "off",
+      "max_new_tokens": 10,
+      "estimated_prefill_tokens": 2580,
+      "estimated_tokens": 2590,
+      "repeat_filler": {
+        "prefix": "Remember this secret tag: TAG-7391-QWEN. Below is filler telemetry.\n",
+        "line_template": "record {i:04d}: metric_a={a} metric_b={b} region=eu-central checksum=0x{c:04x}\n",
+        "count": 140,
+        "suffix": "\nWhat was the exact secret tag mentioned at the start?"
+      }
+    }
+  ]
+}
