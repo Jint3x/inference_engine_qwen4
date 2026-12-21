@@ -19,6 +19,8 @@ src/models/qwen4exp.cpp, which says "the converter folded each gamma to (1 + w)"
 """
 from __future__ import annotations
 
+import os
+
 import numpy as np
 
 F32 = np.float32
@@ -63,6 +65,25 @@ def softmax(x: np.ndarray, axis: int = -1) -> np.ndarray:
 def linear(x: np.ndarray, w: np.ndarray) -> np.ndarray:
     """nn.Linear without bias: x (..., in) @ W(out, in).T -> (..., out)."""
     return x @ w.T
+
+
+def _kernels_enabled() -> bool:
+    return os.environ.get("QWEN4_DISABLE_KERNELS") != "1"
+
+
+def linear_weight(x: np.ndarray, weights, name: str, use_kernels: bool = True) -> np.ndarray:
+    """nn.Linear without bias using `weights`, preferring fused Q8_0 kernels when available."""
+    if use_kernels and _kernels_enabled():
+        get_raw = getattr(weights, "get_raw", None)
+        if get_raw is not None:
+            raw_info = get_raw(name)
+            if raw_info is not None:
+                raw, type_name, (out_features, in_features) = raw_info
+                if type_name == "Q8_0":
+                    from . import kernels
+                    if kernels.is_available() and in_features % kernels.QK8_0 == 0:
+                        return kernels.q8_0_matmul(x, raw, out_features, in_features)
+    return linear(x, weights.get(name))
 
 
 # ----------------------------------------------------------------------------
@@ -161,6 +182,25 @@ def hc_mix(hyper: np.ndarray, norm_w: np.ndarray, down_w: np.ndarray, up_w: np.n
     return mixed.astype(F32, copy=False), hyper, inject_w.astype(F32, copy=False)
 
 
+def hc_mix_weights(hyper: np.ndarray, weights, prefix: str, eps: float,
+                   hc_count: int = 4, with_inject: bool = True):
+    """Like `hc_mix`, reading tensors from `weights` so Q8_0 projections use fused kernels."""
+    T, width = hyper.shape
+    hidden = width // hc_count
+    down_name = prefix + ("down_inject.weight" if with_inject else "down.weight")
+    up_name = prefix + "up.weight"
+    xn = rms_norm(hyper, weights.get(prefix + "norm.weight"), eps, group_size=hidden)
+    proj = linear_weight(xn, weights, down_name) / F32(hc_count)
+    n_low = proj.shape[1] - (hc_count if with_inject else 0)
+    low = silu(proj[:, :n_low])
+    mix = sigmoid(linear_weight(low, weights, up_name))
+    mixed = (mix * xn).reshape(T, hc_count, hidden).mean(axis=1)
+    if not with_inject:
+        return mixed.astype(F32, copy=False)
+    inject_w = 2.0 * sigmoid(proj[:, n_low:])
+    return mixed.astype(F32, copy=False), hyper, inject_w.astype(F32, copy=False)
+
+
 def hc_inject(hyper: np.ndarray, out: np.ndarray, inject_w: np.ndarray) -> np.ndarray:
     """hyper + (out[..., None, :] * w[..., None]).flatten: add the block output to each stream.
 
@@ -200,10 +240,35 @@ def swiglu(x: np.ndarray, gate_w: np.ndarray, up_w: np.ndarray, down_w: np.ndarr
     return linear(silu(linear(x, gate_w)) * linear(x, up_w), down_w)
 
 
+def swiglu_weight(x: np.ndarray, weights, gate_name: str, up_name: str, down_name: str,
+                  use_kernels: bool = True) -> np.ndarray:
+    """SwiGLU MLP using `weights`, preferring fused Q8_0 kernel when all three matrices are Q8_0."""
+    if use_kernels and _kernels_enabled():
+        get_raw = getattr(weights, "get_raw", None)
+        if get_raw is not None:
+            g_info = get_raw(gate_name)
+            u_info = get_raw(up_name)
+            d_info = get_raw(down_name)
+            if g_info is not None and u_info is not None and d_info is not None:
+                g_raw, g_type, g_shape = g_info
+                u_raw, u_type, u_shape = u_info
+                d_raw, d_type, d_shape = d_info
+                if g_type == "Q8_0" and u_type == "Q8_0" and d_type == "Q8_0":
+                    inter_dim, hidden_dim = g_shape
+                    if u_shape == (inter_dim, hidden_dim) and d_shape == (hidden_dim, inter_dim):
+                        from . import kernels
+                        if (kernels.is_available()
+                                and hidden_dim % kernels.QK8_0 == 0
+                                and inter_dim % kernels.QK8_0 == 0):
+                            return kernels.swiglu_q8_0(
+                                x, g_raw, u_raw, d_raw, inter_dim, hidden_dim
+                            )
+    return swiglu(x, weights.get(gate_name), weights.get(up_name), weights.get(down_name))
+
+
 def _try_swiglu_q4_k(x: np.ndarray, p: str, e: int, weights) -> np.ndarray | None:
     """Run the fused Q4_K expert kernel if raw Q4_K bytes and native kernels are available."""
-    import os
-    if os.environ.get("QWEN4_DISABLE_KERNELS") == "1":
+    if not _kernels_enabled():
         return None
     expert_raw = getattr(weights, "expert_raw", None)
     if expert_raw is None:
@@ -244,8 +309,13 @@ def moe_block(x: np.ndarray, layer: int, weights, top_k: int = 8, norm_topk: boo
     T = x.shape[0]
 
     # shared expert, scaled by a per-token sigmoid gate (HF: shared_expert_gate is Linear(2048 -> 1))
-    shared = swiglu(x, weights.get(p + "ffn_gate_shexp.weight"), weights.get(p + "ffn_up_shexp.weight"),
-                    weights.get(p + "ffn_down_shexp.weight"))
+    shared = swiglu_weight(
+        x, weights,
+        p + "ffn_gate_shexp.weight",
+        p + "ffn_up_shexp.weight",
+        p + "ffn_down_shexp.weight",
+        use_kernels=use_kernels,
+    )
     gate_w = weights.get(p + "ffn_gate_inp_shexp.weight")       # (2048,): one output, so 1-D in GGUF
     shared = sigmoid(x @ gate_w)[:, None] * shared
 

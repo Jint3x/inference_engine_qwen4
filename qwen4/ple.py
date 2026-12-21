@@ -29,7 +29,7 @@ import numpy as np
 
 from .config import CONFIG
 from .deltanet import causal_conv
-from .layers import F32, linear, rms_norm, sigmoid
+from .layers import F32, linear_weight, rms_norm, sigmoid
 
 TABLE = "per_layer_token_embd.weight"
 
@@ -104,9 +104,9 @@ def ple(hyper: np.ndarray, ids: np.ndarray, layer: int, weights, state: PLEState
     rows, ctx = ngram_ids(ids, state, cfg)
     emb = weights.rows(TABLE, rows).reshape(T, -1)                        # (T, 16*128 = 2048)
 
-    key = rms_norm(linear(emb, weights.get(p + "ple_key.weight")), weights.get(p + "ple_norm_key.weight"),
+    key = rms_norm(linear_weight(emb, weights, p + "ple_key.weight"), weights.get(p + "ple_norm_key.weight"),
                    eps, group_size=H).reshape(T, hc, H)
-    value = linear(emb, weights.get(p + "ple_value.weight"))              # (T, 2048), shared by streams
+    value = linear_weight(emb, weights, p + "ple_value.weight")           # (T, 2048), shared by streams
     query = rms_norm(hyper, weights.get(p + "ple_norm_query.weight"), eps, group_size=H).reshape(T, hc, H)
 
     gate = (key * query).sum(axis=-1, keepdims=True) / F32(np.sqrt(H))    # (T, 4, 1)

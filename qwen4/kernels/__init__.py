@@ -1,7 +1,7 @@
-"""Compiled quantized Q4_K x Q8_K kernels with runtime CPU ISA dispatch.
+"""Compiled quantized Q4_K / Q8_0 kernels with runtime CPU ISA dispatch.
 
 Directory layout (extensible for future CPU ISAs such as ARM NEON or x86 AMX):
-    common.h           Shared Q4_K / Q8_K block layouts and backend vtable
+    common.h           Shared Q4_K / Q8_K / Q8_0 block layouts and backend vtable
     dispatch.c         Runtime CPU feature detection and public C entry points
     x86_avx512_vnni.c  AVX-512 VNNI (vpdpbusd) backend
     x86_avx512.c       AVX-512 BW (vpmaddubsw + vpmaddwd) backend
@@ -26,6 +26,8 @@ import numpy as np
 
 QK_K = 256
 Q4_K_BLOCK_BYTES = 144
+QK8_0 = 32
+Q8_0_BLOCK_BYTES = 34
 
 _DIR = Path(__file__).resolve().parent
 _LIB_PATH = _DIR / "_kernels.so"
@@ -136,6 +138,14 @@ def _configure_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
     ]
     lib.qwen4_swiglu_q4_k.restype = None
 
+    lib.qwen4_q8_0_matmul_f32.argtypes = [c_void_p, c_void_p, c_void_p, c_int, c_int, c_int]
+    lib.qwen4_q8_0_matmul_f32.restype = None
+
+    lib.qwen4_swiglu_q8_0.argtypes = [
+        c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_int, c_int, c_int
+    ]
+    lib.qwen4_swiglu_q8_0.restype = None
+
     return lib
 
 
@@ -202,7 +212,7 @@ def set_isa(name: str) -> str:
     return lib.qwen4_active_isa().decode("ascii")
 
 
-def _as_u8_view(raw, expected_nbytes: int, label: str) -> np.ndarray:
+def _as_u8_view(raw, expected_nbytes: int, label: str, quant_name: str = "Q4_K") -> np.ndarray:
     """Zero-copy contiguous uint8 view of raw quantized weight bytes."""
     if isinstance(raw, np.ndarray) and raw.dtype == np.uint8 and raw.flags.c_contiguous:
         arr = raw.reshape(-1)
@@ -210,7 +220,9 @@ def _as_u8_view(raw, expected_nbytes: int, label: str) -> np.ndarray:
         mv = memoryview(raw).cast("B")
         arr = np.frombuffer(mv, dtype=np.uint8)
     if arr.nbytes != expected_nbytes:
-        raise ValueError(f"{label}: expected {expected_nbytes} bytes of Q4_K data, got {arr.nbytes}")
+        raise ValueError(
+            f"{label}: expected {expected_nbytes} bytes of {quant_name} data, got {arr.nbytes}"
+        )
     return arr
 
 
@@ -236,7 +248,7 @@ def q4_k_matmul(x: np.ndarray, w_q4k, out_features: int, in_features: int) -> np
         raise ValueError(f"x last dim {x_2d.shape[1]} != in_features {in_features}")
 
     expected_bytes = out_features * (in_features // QK_K) * Q4_K_BLOCK_BYTES
-    w_arr = _as_u8_view(w_q4k, expected_bytes, "w_q4k")
+    w_arr = _as_u8_view(w_q4k, expected_bytes, "w_q4k", "Q4_K")
 
     t = x_2d.shape[0]
     out = np.empty((t, out_features), dtype=np.float32)
@@ -281,9 +293,9 @@ def swiglu_q4_k(x: np.ndarray, w_gate, w_up, w_down,
 
     gate_up_bytes = inter_dim * (hidden_dim // QK_K) * Q4_K_BLOCK_BYTES
     down_bytes = hidden_dim * (inter_dim // QK_K) * Q4_K_BLOCK_BYTES
-    g_arr = _as_u8_view(w_gate, gate_up_bytes, "w_gate")
-    u_arr = _as_u8_view(w_up, gate_up_bytes, "w_up")
-    d_arr = _as_u8_view(w_down, down_bytes, "w_down")
+    g_arr = _as_u8_view(w_gate, gate_up_bytes, "w_gate", "Q4_K")
+    u_arr = _as_u8_view(w_up, gate_up_bytes, "w_up", "Q4_K")
+    d_arr = _as_u8_view(w_down, down_bytes, "w_down", "Q4_K")
 
     t = x_2d.shape[0]
     out = np.empty((t, hidden_dim), dtype=np.float32)
@@ -301,9 +313,98 @@ def swiglu_q4_k(x: np.ndarray, w_gate, w_up, w_down,
     return out[0] if squeeze else out
 
 
+def q8_0_matmul(x: np.ndarray, w_raw, out_features: int, in_features: int) -> np.ndarray:
+    """Compute x (..., K) @ W(M, K).T directly on raw Q8_0 bytes via Q8_0 activation quantization."""
+    lib = _load()
+    if lib is None:
+        raise RuntimeError(f"Native kernels unavailable: {_load_error}")
+    if in_features <= 0 or in_features % QK8_0 != 0:
+        raise ValueError(f"in_features ({in_features}) must be a positive multiple of {QK8_0}")
+    if out_features <= 0:
+        raise ValueError(f"out_features ({out_features}) must be positive")
+
+    x_arr = np.ascontiguousarray(x, dtype=np.float32)
+    squeeze = x_arr.ndim == 1
+    if squeeze:
+        x_2d = x_arr[None, :]
+    elif x_arr.ndim == 2:
+        x_2d = x_arr
+    else:
+        raise ValueError(f"x must be 1-D or 2-D, got shape {x_arr.shape}")
+    if x_2d.shape[1] != in_features:
+        raise ValueError(f"x last dim {x_2d.shape[1]} != in_features {in_features}")
+
+    expected_bytes = out_features * (in_features // QK8_0) * Q8_0_BLOCK_BYTES
+    w_arr = _as_u8_view(w_raw, expected_bytes, "w_raw", "Q8_0")
+
+    t = x_2d.shape[0]
+    out = np.empty((t, out_features), dtype=np.float32)
+    if t > 0:
+        lib.qwen4_q8_0_matmul_f32(
+            w_arr.ctypes.data,
+            x_2d.ctypes.data,
+            out.ctypes.data,
+            t,
+            out_features,
+            in_features,
+        )
+    return out[0] if squeeze else out
+
+
+def swiglu_q8_0(x: np.ndarray, g_raw, u_raw, d_raw,
+                inter_dim: int, hidden_dim: int) -> np.ndarray:
+    """Fused Q8_0 SwiGLU MLP: down(silu(gate(x)) * up(x)).
+
+    Quantizes x (T, hidden_dim) to Q8_0 once for both gate and up projections,
+    applies silu(gate) * up in C, quantizes the intermediate (T, inter_dim) to
+    Q8_0 once, and computes down directly against Q8_0 bytes.
+    """
+    lib = _load()
+    if lib is None:
+        raise RuntimeError(f"Native kernels unavailable: {_load_error}")
+    if hidden_dim <= 0 or hidden_dim % QK8_0 != 0:
+        raise ValueError(f"hidden_dim ({hidden_dim}) must be a positive multiple of {QK8_0}")
+    if inter_dim <= 0 or inter_dim % QK8_0 != 0:
+        raise ValueError(f"inter_dim ({inter_dim}) must be a positive multiple of {QK8_0}")
+
+    x_arr = np.ascontiguousarray(x, dtype=np.float32)
+    squeeze = x_arr.ndim == 1
+    if squeeze:
+        x_2d = x_arr[None, :]
+    elif x_arr.ndim == 2:
+        x_2d = x_arr
+    else:
+        raise ValueError(f"x must be 1-D or 2-D, got shape {x_arr.shape}")
+    if x_2d.shape[1] != hidden_dim:
+        raise ValueError(f"x last dim {x_2d.shape[1]} != hidden_dim {hidden_dim}")
+
+    gate_up_bytes = inter_dim * (hidden_dim // QK8_0) * Q8_0_BLOCK_BYTES
+    down_bytes = hidden_dim * (inter_dim // QK8_0) * Q8_0_BLOCK_BYTES
+    g_arr = _as_u8_view(g_raw, gate_up_bytes, "g_raw", "Q8_0")
+    u_arr = _as_u8_view(u_raw, gate_up_bytes, "u_raw", "Q8_0")
+    d_arr = _as_u8_view(d_raw, down_bytes, "d_raw", "Q8_0")
+
+    t = x_2d.shape[0]
+    out = np.empty((t, hidden_dim), dtype=np.float32)
+    if t > 0:
+        lib.qwen4_swiglu_q8_0(
+            x_2d.ctypes.data,
+            g_arr.ctypes.data,
+            u_arr.ctypes.data,
+            d_arr.ctypes.data,
+            out.ctypes.data,
+            t,
+            inter_dim,
+            hidden_dim,
+        )
+    return out[0] if squeeze else out
+
+
 __all__ = [
     "QK_K",
     "Q4_K_BLOCK_BYTES",
+    "QK8_0",
+    "Q8_0_BLOCK_BYTES",
     "active_isa",
     "available_isas",
     "build",
@@ -311,6 +412,8 @@ __all__ = [
     "is_available",
     "load_error",
     "q4_k_matmul",
+    "q8_0_matmul",
     "set_isa",
     "swiglu_q4_k",
+    "swiglu_q8_0",
 ]
