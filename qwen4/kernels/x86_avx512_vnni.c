@@ -159,10 +159,10 @@ static void q4_k_q8_k_matvec_avx512_vnni(const block_q4_K *w, const block_q8_K *
 }
 
 static void q4_k_q8_k_matmul_avx512_vnni(const block_q4_K *w, const block_q8_K *x,
-                                         float *y, int t, int m, int k) {
+                                         float *y, int t, int m, int k, int ldy) {
     const int nb = k / QK_K;
     for (int tok = 0; tok < t; ++tok) {
-        q4_k_q8_k_matvec_avx512_vnni(w, x + (size_t)tok * nb, y + (size_t)tok * m, m, k);
+        q4_k_q8_k_matvec_avx512_vnni(w, x + (size_t)tok * nb, y + (size_t)tok * ldy, m, k);
     }
 }
 
@@ -337,7 +337,7 @@ static inline __m512 acc_one_prew_vnni(__m512 acc, const __m512i w0, const __m51
 }
 
 static void q8_0_matmul_avx512_vnni(const block_q8_0 *w, const block_q8_0_act *x,
-                                    float *y, int t, int m, int k) {
+                                    float *y, int t, int m, int k, int ldy) {
     const int nb = k / QK8_0;
     const __m512i zero = _mm512_setzero_si512();
     const __m512i v80  = _mm512_set1_epi8((char)-128);
@@ -380,13 +380,13 @@ static void q8_0_matmul_avx512_vnni(const block_q8_0 *w, const block_q8_0_act *x
                     acc3 = acc_one_prew_vnni(acc3, w0, corr_w, dw, x3 + b, v80);
                 }
 
-                y[(size_t)(tok + 0) * m + row] = _mm512_reduce_add_ps(acc0);
-                y[(size_t)(tok + 1) * m + row] = _mm512_reduce_add_ps(acc1);
-                y[(size_t)(tok + 2) * m + row] = _mm512_reduce_add_ps(acc2);
-                y[(size_t)(tok + 3) * m + row] = _mm512_reduce_add_ps(acc3);
+                y[(size_t)(tok + 0) * ldy + row] = _mm512_reduce_add_ps(acc0);
+                y[(size_t)(tok + 1) * ldy + row] = _mm512_reduce_add_ps(acc1);
+                y[(size_t)(tok + 2) * ldy + row] = _mm512_reduce_add_ps(acc2);
+                y[(size_t)(tok + 3) * ldy + row] = _mm512_reduce_add_ps(acc3);
             }
             for (; tok < tok_end; ++tok) {
-                y[(size_t)tok * m + row] = vec_dot_q8_0_vnni(wr, x + (size_t)tok * nb, nb);
+                y[(size_t)tok * ldy + row] = vec_dot_q8_0_vnni(wr, x + (size_t)tok * nb, nb);
             }
         }
     }
