@@ -157,10 +157,10 @@ static void q4_k_q8_k_matvec_avx512(const block_q4_K *w, const block_q8_K *x,
 }
 
 static void q4_k_q8_k_matmul_avx512(const block_q4_K *w, const block_q8_K *x,
-                                    float *y, int t, int m, int k) {
+                                    float *y, int t, int m, int k, int ldy) {
     const int nb = k / QK_K;
     for (int tok = 0; tok < t; ++tok) {
-        q4_k_q8_k_matvec_avx512(w, x + (size_t)tok * nb, y + (size_t)tok * m, m, k);
+        q4_k_q8_k_matvec_avx512(w, x + (size_t)tok * nb, y + (size_t)tok * ldy, m, k);
     }
 }
 
@@ -283,7 +283,7 @@ static void q8_0_matvec_avx512(const block_q8_0 *w, const block_q8_0_act *x,
 }
 
 static void q8_0_matmul_avx512(const block_q8_0 *w, const block_q8_0_act *x,
-                               float *y, int t, int m, int k) {
+                               float *y, int t, int m, int k, int ldy) {
     const int nb = k / QK8_0;
     const __m256i ones = _mm256_set1_epi16(1);
 
@@ -332,13 +332,13 @@ static void q8_0_matmul_avx512(const block_q8_0 *w, const block_q8_0_act *x,
                     }
                 }
 
-                y[(size_t)(tok + 0) * m + row] = hsum_ps_256_512(acc0);
-                y[(size_t)(tok + 1) * m + row] = hsum_ps_256_512(acc1);
-                y[(size_t)(tok + 2) * m + row] = hsum_ps_256_512(acc2);
-                y[(size_t)(tok + 3) * m + row] = hsum_ps_256_512(acc3);
+                y[(size_t)(tok + 0) * ldy + row] = hsum_ps_256_512(acc0);
+                y[(size_t)(tok + 1) * ldy + row] = hsum_ps_256_512(acc1);
+                y[(size_t)(tok + 2) * ldy + row] = hsum_ps_256_512(acc2);
+                y[(size_t)(tok + 3) * ldy + row] = hsum_ps_256_512(acc3);
             }
             for (; tok < tok_end; ++tok) {
-                y[(size_t)tok * m + row] = vec_dot_q8_0_avx512(wr, x + (size_t)tok * nb, nb);
+                y[(size_t)tok * ldy + row] = vec_dot_q8_0_avx512(wr, x + (size_t)tok * nb, nb);
             }
         }
     }

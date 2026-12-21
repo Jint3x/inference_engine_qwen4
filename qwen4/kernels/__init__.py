@@ -59,7 +59,7 @@ def _source_specs() -> tuple[tuple[str, tuple[str, ...]], ...]:
 
 
 def _all_inputs() -> list[Path]:
-    files = [_DIR / h for h in _COMMON_HEADERS]
+    files = [_DIR / "__init__.py", *(_DIR / h for h in _COMMON_HEADERS)]
     files.extend(_DIR / src for src, _ in _source_specs())
     return files
 
@@ -69,6 +69,22 @@ def _needs_rebuild() -> bool:
         return True
     lib_mtime = _LIB_PATH.stat().st_mtime
     return any(p.stat().st_mtime > lib_mtime for p in _all_inputs())
+
+
+def _compiler_supports_openmp(cc: str, tmp_path: Path) -> bool:
+    """Return True if `cc` compiles and links a minimal OpenMP shared library."""
+    probe_c = tmp_path / "_omp_probe.c"
+    probe_so = tmp_path / "_omp_probe.so"
+    probe_c.write_text(
+        "#include <omp.h>\nint qwen4_omp_probe(void) { return omp_get_max_threads(); }\n",
+        encoding="ascii",
+    )
+    proc = subprocess.run(
+        [cc, "-shared", "-fPIC", "-fopenmp", str(probe_c), "-o", str(probe_so)],
+        capture_output=True,
+        text=True,
+    )
+    return proc.returncode == 0
 
 
 def build(force: bool = False) -> Path:
@@ -85,10 +101,14 @@ def build(force: bool = False) -> Path:
 
     with tempfile.TemporaryDirectory(prefix="qwen4_kernels_") as tmp:
         tmp_path = Path(tmp)
+        omp_flags = ["-fopenmp"] if _compiler_supports_openmp(cc, tmp_path) else []
         objs: list[str] = []
         for src_name, isa_flags in specs:
             obj_path = tmp_path / (Path(src_name).stem + ".o")
-            cmd = [cc, *base_flags, *isa_flags, "-c", str(_DIR / src_name), "-o", str(obj_path)]
+            cmd = [
+                cc, *base_flags, *omp_flags, *isa_flags,
+                "-c", str(_DIR / src_name), "-o", str(obj_path),
+            ]
             proc = subprocess.run(cmd, capture_output=True, text=True)
             if proc.returncode != 0:
                 raise RuntimeError(
@@ -100,7 +120,7 @@ def build(force: bool = False) -> Path:
         fd, staged_name = tempfile.mkstemp(prefix="_kernels.", suffix=".so.tmp", dir=str(_DIR))
         os.close(fd)
         try:
-            link_cmd = [cc, "-shared", "-O3", *objs, "-lm", "-o", staged_name]
+            link_cmd = [cc, "-shared", "-O3", *omp_flags, *objs, "-lm", "-o", staged_name]
             proc = subprocess.run(link_cmd, capture_output=True, text=True)
             if proc.returncode != 0:
                 raise RuntimeError(f"Failed to link _kernels.so:\n{proc.stderr}")
@@ -130,6 +150,15 @@ def _configure_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.qwen4_set_isa.argtypes = [c_char_p]
     lib.qwen4_set_isa.restype = c_int
 
+    lib.qwen4_has_openmp.argtypes = []
+    lib.qwen4_has_openmp.restype = c_int
+
+    lib.qwen4_get_num_threads.argtypes = []
+    lib.qwen4_get_num_threads.restype = c_int
+
+    lib.qwen4_set_num_threads.argtypes = [c_int]
+    lib.qwen4_set_num_threads.restype = c_int
+
     lib.qwen4_q4_k_matmul_f32.argtypes = [c_void_p, c_void_p, c_void_p, c_int, c_int, c_int]
     lib.qwen4_q4_k_matmul_f32.restype = None
 
@@ -137,6 +166,14 @@ def _configure_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
         c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_int, c_int, c_int
     ]
     lib.qwen4_swiglu_q4_k.restype = None
+
+    lib.qwen4_moe_swiglu_q4_k.argtypes = [
+        c_void_p, c_int,
+        c_void_p, c_void_p, c_void_p,
+        c_void_p, c_void_p, c_void_p,
+        c_void_p, c_int, c_int, c_int,
+    ]
+    lib.qwen4_moe_swiglu_q4_k.restype = None
 
     lib.qwen4_q8_0_matmul_f32.argtypes = [c_void_p, c_void_p, c_void_p, c_int, c_int, c_int]
     lib.qwen4_q8_0_matmul_f32.restype = None
@@ -210,6 +247,31 @@ def set_isa(name: str) -> str:
     if rc != 0:
         raise ValueError(f"ISA {name!r} is not supported on this CPU (available: {available_isas()})")
     return lib.qwen4_active_isa().decode("ascii")
+
+
+def has_openmp() -> bool:
+    """True when `_kernels.so` was compiled and linked with OpenMP support."""
+    lib = _load()
+    return bool(lib.qwen4_has_openmp()) if lib is not None else False
+
+
+def get_num_threads() -> int:
+    """Active OpenMP thread count used by native kernels (1 when OpenMP is unavailable)."""
+    lib = _load()
+    return int(lib.qwen4_get_num_threads()) if lib is not None else 1
+
+
+def set_num_threads(n: int | None) -> int:
+    """Set the OpenMP thread count (`None` resets to the default from env/hardware)."""
+    lib = _load()
+    if lib is None:
+        raise RuntimeError(f"Native kernels unavailable: {_load_error}")
+    if n is None:
+        return int(lib.qwen4_set_num_threads(0))
+    ni = int(n)
+    if ni < 1:
+        raise ValueError(f"num_threads must be >= 1 (or None for default), got {n!r}")
+    return int(lib.qwen4_set_num_threads(ni))
 
 
 def _as_u8_view(raw, expected_nbytes: int, label: str, quant_name: str = "Q4_K") -> np.ndarray:
@@ -313,6 +375,108 @@ def swiglu_q4_k(x: np.ndarray, w_gate, w_up, w_down,
     return out[0] if squeeze else out
 
 
+def moe_swiglu_q4_k(
+    x: np.ndarray,
+    w_gates,
+    w_ups,
+    w_downs,
+    exp_offsets: np.ndarray,
+    tok_ids: np.ndarray,
+    tok_weights: np.ndarray,
+    inter_dim: int,
+    hidden_dim: int,
+) -> np.ndarray:
+    """Batched multi-expert fused Q4_K SwiGLU across all active experts in one C call.
+
+    `exp_offsets` (n_experts + 1,), `tok_ids` (total_assign,), and `tok_weights`
+    (total_assign,) form a CSR routing table: active expert `e` runs on assignments
+    `p in [exp_offsets[e], exp_offsets[e + 1])`, reading `x[tok_ids[p]]` and
+    accumulating `tok_weights[p] * expert_e(x[tok_ids[p]])` into `out[tok_ids[p]]`
+    in strict ascending expert order (0-ULP deterministic across thread counts).
+    """
+    lib = _load()
+    if lib is None:
+        raise RuntimeError(f"Native kernels unavailable: {_load_error}")
+    if hidden_dim <= 0 or hidden_dim % QK_K != 0:
+        raise ValueError(f"hidden_dim ({hidden_dim}) must be a positive multiple of {QK_K}")
+    if inter_dim <= 0 or inter_dim % QK_K != 0:
+        raise ValueError(f"inter_dim ({inter_dim}) must be a positive multiple of {QK_K}")
+
+    x_arr = np.ascontiguousarray(x, dtype=np.float32)
+    squeeze = x_arr.ndim == 1
+    if squeeze:
+        x_2d = x_arr[None, :]
+    elif x_arr.ndim == 2:
+        x_2d = x_arr
+    else:
+        raise ValueError(f"x must be 1-D or 2-D, got shape {x_arr.shape}")
+    if x_2d.shape[1] != hidden_dim:
+        raise ValueError(f"x last dim {x_2d.shape[1]} != hidden_dim {hidden_dim}")
+
+    n_experts = len(w_gates)
+    if len(w_ups) != n_experts or len(w_downs) != n_experts:
+        raise ValueError(
+            f"w_gates ({n_experts}), w_ups ({len(w_ups)}), and w_downs ({len(w_downs)}) "
+            "must have the same length"
+        )
+
+    offsets_arr = np.ascontiguousarray(exp_offsets, dtype=np.int32)
+    if offsets_arr.ndim != 1 or offsets_arr.shape[0] != n_experts + 1:
+        raise ValueError(
+            f"exp_offsets must be 1-D of length {n_experts + 1}, got shape {offsets_arr.shape}"
+        )
+    if int(offsets_arr[0]) != 0 or (n_experts > 0 and bool(np.any(offsets_arr[1:] < offsets_arr[:-1]))):
+        raise ValueError("exp_offsets must start at 0 and be monotonically non-decreasing")
+
+    total_assign = int(offsets_arr[-1])
+    tok_ids_arr = np.ascontiguousarray(tok_ids, dtype=np.int32)
+    tok_weights_arr = np.ascontiguousarray(tok_weights, dtype=np.float32)
+    if tok_ids_arr.ndim != 1 or tok_ids_arr.shape[0] != total_assign:
+        raise ValueError(
+            f"tok_ids must be 1-D of length {total_assign}, got shape {tok_ids_arr.shape}"
+        )
+    if tok_weights_arr.ndim != 1 or tok_weights_arr.shape[0] != total_assign:
+        raise ValueError(
+            f"tok_weights must be 1-D of length {total_assign}, got shape {tok_weights_arr.shape}"
+        )
+
+    t = x_2d.shape[0]
+    if total_assign > 0:
+        if t == 0 or int(tok_ids_arr.min()) < 0 or int(tok_ids_arr.max()) >= t:
+            raise ValueError(f"tok_ids out of range for T={t}")
+
+    out = np.zeros((t, hidden_dim), dtype=np.float32)
+    if t == 0 or n_experts == 0 or total_assign == 0:
+        return out[0] if squeeze else out
+
+    gate_up_bytes = inter_dim * (hidden_dim // QK_K) * Q4_K_BLOCK_BYTES
+    down_bytes = hidden_dim * (inter_dim // QK_K) * Q4_K_BLOCK_BYTES
+    g_arrs = [_as_u8_view(w, gate_up_bytes, f"w_gates[{i}]", "Q4_K") for i, w in enumerate(w_gates)]
+    u_arrs = [_as_u8_view(w, gate_up_bytes, f"w_ups[{i}]", "Q4_K") for i, w in enumerate(w_ups)]
+    d_arrs = [_as_u8_view(w, down_bytes, f"w_downs[{i}]", "Q4_K") for i, w in enumerate(w_downs)]
+
+    ptr_array_t = ctypes.c_void_p * n_experts
+    g_ptrs = ptr_array_t(*(a.ctypes.data for a in g_arrs))
+    u_ptrs = ptr_array_t(*(a.ctypes.data for a in u_arrs))
+    d_ptrs = ptr_array_t(*(a.ctypes.data for a in d_arrs))
+
+    lib.qwen4_moe_swiglu_q4_k(
+        x_2d.ctypes.data,
+        n_experts,
+        ctypes.addressof(g_ptrs),
+        ctypes.addressof(u_ptrs),
+        ctypes.addressof(d_ptrs),
+        offsets_arr.ctypes.data,
+        tok_ids_arr.ctypes.data,
+        tok_weights_arr.ctypes.data,
+        out.ctypes.data,
+        t,
+        inter_dim,
+        hidden_dim,
+    )
+    return out[0] if squeeze else out
+
+
 def q8_0_matmul(x: np.ndarray, w_raw, out_features: int, in_features: int) -> np.ndarray:
     """Compute x (..., K) @ W(M, K).T directly on raw Q8_0 bytes via Q8_0 activation quantization."""
     lib = _load()
@@ -409,11 +573,15 @@ __all__ = [
     "available_isas",
     "build",
     "compiled_isas",
+    "get_num_threads",
+    "has_openmp",
     "is_available",
     "load_error",
+    "moe_swiglu_q4_k",
     "q4_k_matmul",
     "q8_0_matmul",
     "set_isa",
+    "set_num_threads",
     "swiglu_q4_k",
     "swiglu_q8_0",
 ]

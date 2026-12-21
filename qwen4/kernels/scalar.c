@@ -88,10 +88,10 @@ static void q4_k_q8_k_matvec_scalar(const block_q4_K *w, const block_q8_K *x,
 }
 
 static void q4_k_q8_k_matmul_scalar(const block_q4_K *w, const block_q8_K *x,
-                                    float *y, int t, int m, int k) {
+                                    float *y, int t, int m, int k, int ldy) {
     const int nb = k / QK_K;
     for (int tok = 0; tok < t; ++tok) {
-        q4_k_q8_k_matvec_scalar(w, x + (size_t)tok * nb, y + (size_t)tok * m, m, k);
+        q4_k_q8_k_matvec_scalar(w, x + (size_t)tok * nb, y + (size_t)tok * ldy, m, k);
     }
 }
 
@@ -153,10 +153,10 @@ static void q8_0_matvec_scalar(const block_q8_0 *w, const block_q8_0_act *x,
 }
 
 static void q8_0_matmul_scalar(const block_q8_0 *w, const block_q8_0_act *x,
-                               float *y, int t, int m, int k) {
+                               float *y, int t, int m, int k, int ldy) {
     const int nb = k / QK8_0;
     for (int tok = 0; tok < t; ++tok) {
-        q8_0_matvec_scalar(w, x + (size_t)tok * nb, y + (size_t)tok * m, m, k);
+        q8_0_matvec_scalar(w, x + (size_t)tok * nb, y + (size_t)tok * ldy, m, k);
     }
 }
 

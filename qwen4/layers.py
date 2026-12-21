@@ -321,19 +321,62 @@ def moe_block(x: np.ndarray, layer: int, weights, top_k: int = 8, norm_topk: boo
 
     idx, w = route(x, weights.get(p + "ffn_gate_inp.weight"), top_k, norm_topk)
 
-    out = np.zeros_like(x)
     chosen = np.unique(idx)
     exp_names = (p + "ffn_gate_exps.weight", p + "ffn_up_exps.weight", p + "ffn_down_exps.weight")
     fetch = getattr(weights, "fetch_experts_raw", None)
     prefetched = fetch(exp_names, chosen) if fetch is not None else None
     if prefetched is not None:
-        import os
         from . import dequant, kernels
         can_kernel = (
             use_kernels
-            and os.environ.get("QWEN4_DISABLE_KERNELS") != "1"
+            and _kernels_enabled()
             and kernels.is_available()
         )
+        if can_kernel and len(chosen) > 0:
+            first_g = prefetched[int(chosen[0])][0]
+            inter_dim, hidden_dim = first_g[2]
+            if (
+                hidden_dim % kernels.QK_K == 0
+                and inter_dim % kernels.QK_K == 0
+                and all(
+                    g_t == "Q4_K" and u_t == "Q4_K" and d_t == "Q4_K"
+                    and g_s == (inter_dim, hidden_dim)
+                    and u_s == (inter_dim, hidden_dim)
+                    and d_s == (hidden_dim, inter_dim)
+                    for e in chosen
+                    for (_, g_t, g_s), (_, u_t, u_s), (_, d_t, d_s) in (prefetched[int(e)],)
+                )
+            ):
+                if T == 1:
+                    order = np.argsort(idx[0], kind="stable")
+                    exp_ids = idx[0, order]
+                    exp_offsets = np.arange(len(exp_ids) + 1, dtype=np.int32)
+                    tok_ids = np.zeros(len(exp_ids), dtype=np.int32)
+                    tok_weights = np.ascontiguousarray(w[0, order], dtype=F32)
+                else:
+                    flat_exp = idx.reshape(-1)
+                    flat_tok = np.repeat(np.arange(T, dtype=np.int32), idx.shape[1])
+                    flat_w = w.reshape(-1).astype(F32, copy=False)
+                    order = np.argsort(flat_exp, kind="stable")
+                    sorted_exp = flat_exp[order]
+                    tok_ids = np.ascontiguousarray(flat_tok[order], dtype=np.int32)
+                    tok_weights = np.ascontiguousarray(flat_w[order], dtype=F32)
+                    exp_ids, counts = np.unique(sorted_exp, return_counts=True)
+                    exp_offsets = np.empty(len(exp_ids) + 1, dtype=np.int32)
+                    exp_offsets[0] = 0
+                    np.cumsum(counts, dtype=np.int32, out=exp_offsets[1:])
+
+                w_gates = [prefetched[int(e)][0][0] for e in exp_ids]
+                w_ups = [prefetched[int(e)][1][0] for e in exp_ids]
+                w_downs = [prefetched[int(e)][2][0] for e in exp_ids]
+                out = kernels.moe_swiglu_q4_k(
+                    x, w_gates, w_ups, w_downs,
+                    exp_offsets, tok_ids, tok_weights,
+                    inter_dim, hidden_dim,
+                )
+                return out + shared
+
+    out = np.zeros_like(x)
     for e in chosen:                                             # each chosen expert once
         ei = int(e)
         tok, slot = np.nonzero(idx == e)                         # which tokens picked e, at which rank

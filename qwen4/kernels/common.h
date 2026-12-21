@@ -110,13 +110,13 @@ typedef void (*quantize_row_q8_k_fn)(const float *x, block_q8_K *y, int k);
 typedef void (*q4_k_q8_k_matvec_fn)(const block_q4_K *w, const block_q8_K *x,
                                     float *y, int m, int k);
 typedef void (*q4_k_q8_k_matmul_fn)(const block_q4_K *w, const block_q8_K *x,
-                                    float *y, int t, int m, int k);
+                                    float *y, int t, int m, int k, int ldy);
 
 typedef void (*quantize_row_q8_0_fn)(const float *x, block_q8_0_act *y, int k);
 typedef void (*q8_0_matvec_fn)(const block_q8_0 *w, const block_q8_0_act *x,
                                float *y, int m, int k);
 typedef void (*q8_0_matmul_fn)(const block_q8_0 *w, const block_q8_0_act *x,
-                               float *y, int t, int m, int k);
+                               float *y, int t, int m, int k, int ldy);
 
 typedef struct {
     const char          *name;
@@ -144,6 +144,10 @@ const char *qwen4_available_isas(void);
 const char *qwen4_compiled_isas(void);
 int         qwen4_set_isa(const char *name);
 
+int qwen4_has_openmp(void);
+int qwen4_get_num_threads(void);
+int qwen4_set_num_threads(int n);
+
 void qwen4_quantize_row_q8_k(const float *x, block_q8_K *y, int k);
 void qwen4_q4_k_q8_k_matmul(const void *w_q4k, const block_q8_K *x_q8k,
                             float *y_f32, int t, int m, int k);
@@ -152,6 +156,16 @@ void qwen4_q4_k_matmul_f32(const void *w_q4k, const float *x_f32,
 void qwen4_swiglu_q4_k(const float *x_f32,
                        const void *w_gate, const void *w_up, const void *w_down,
                        float *out_f32, int t, int m, int k);
+void qwen4_moe_swiglu_q4_k(const float *x_f32,
+                           int n_experts,
+                           const void *const *w_gate,
+                           const void *const *w_up,
+                           const void *const *w_down,
+                           const int32_t *exp_offsets,
+                           const int32_t *tok_ids,
+                           const float *tok_weights,
+                           float *out_f32,
+                           int t, int m, int k);
 
 void qwen4_quantize_row_q8_0(const float *x, block_q8_0_act *y, int k);
 void qwen4_q8_0_q8_0_matmul(const void *w_q8_0, const block_q8_0_act *x_q8_0,
