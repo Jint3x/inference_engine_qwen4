@@ -183,6 +183,14 @@ def _configure_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
     ]
     lib.qwen4_swiglu_q8_0.restype = None
 
+    lib.qwen4_deltanet_recurrence.argtypes = [
+        c_void_p, c_void_p, c_void_p,
+        c_void_p, c_void_p,
+        c_void_p, c_void_p, c_void_p,
+        c_int, c_int, c_int, c_int,
+    ]
+    lib.qwen4_deltanet_recurrence.restype = None
+
     return lib
 
 
@@ -564,6 +572,67 @@ def swiglu_q8_0(x: np.ndarray, g_raw, u_raw, d_raw,
     return out[0] if squeeze else out
 
 
+def deltanet_recurrence(
+    q: np.ndarray,
+    k: np.ndarray,
+    v: np.ndarray,
+    beta: np.ndarray,
+    decay: np.ndarray,
+    s_in: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fused C/OpenMP Gated DeltaNet per-token recurrence across value heads.
+
+    q, k:  (T, nk, dk) float32 (already L2-normalized; q already scaled by 1/sqrt(dk))
+    v:     (T, nv, dk) float32
+    beta:  (T, nv) float32
+    decay: (T, nv) float32 (= exp(g))
+    s_in:  (nv, dk, dk) float32 (read-only; never mutated in place)
+
+    Value head h pairs with key head `h % nk`. Returns `(out (T, nv, dk), s_out (nv, dk, dk))`.
+    """
+    lib = _load()
+    if lib is None:
+        raise RuntimeError(f"Native kernels unavailable: {_load_error}")
+
+    q_arr = np.ascontiguousarray(q, dtype=np.float32)
+    k_arr = np.ascontiguousarray(k, dtype=np.float32)
+    v_arr = np.ascontiguousarray(v, dtype=np.float32)
+    b_arr = np.ascontiguousarray(beta, dtype=np.float32)
+    d_arr = np.ascontiguousarray(decay, dtype=np.float32)
+    s_arr = np.ascontiguousarray(s_in, dtype=np.float32)
+
+    if q_arr.ndim != 3 or k_arr.shape != q_arr.shape:
+        raise ValueError(f"q and k must be 3-D with matching shapes, got {q_arr.shape} and {k_arr.shape}")
+    t, nk, dk = q_arr.shape
+    if v_arr.ndim != 3 or v_arr.shape[0] != t or v_arr.shape[2] != dk:
+        raise ValueError(f"v shape {v_arr.shape} incompatible with q shape {q_arr.shape}")
+    nv = v_arr.shape[1]
+    if nk <= 0 or nv <= 0 or nv % nk != 0:
+        raise ValueError(f"nv ({nv}) must be a positive multiple of nk ({nk})")
+    if b_arr.shape != (t, nv) or d_arr.shape != (t, nv):
+        raise ValueError(f"beta {b_arr.shape} and decay {d_arr.shape} must match ({t}, {nv})")
+    if s_arr.shape != (nv, dk, dk):
+        raise ValueError(f"s_in shape {s_arr.shape} must be ({nv}, {dk}, {dk})")
+
+    s_out = np.empty((nv, dk, dk), dtype=np.float32)
+    out = np.empty((t, nv, dk), dtype=np.float32)
+    lib.qwen4_deltanet_recurrence(
+        q_arr.ctypes.data,
+        k_arr.ctypes.data,
+        v_arr.ctypes.data,
+        b_arr.ctypes.data,
+        d_arr.ctypes.data,
+        s_arr.ctypes.data,
+        s_out.ctypes.data,
+        out.ctypes.data,
+        t,
+        nk,
+        nv,
+        dk,
+    )
+    return out, s_out
+
+
 __all__ = [
     "QK_K",
     "Q4_K_BLOCK_BYTES",
@@ -573,6 +642,7 @@ __all__ = [
     "available_isas",
     "build",
     "compiled_isas",
+    "deltanet_recurrence",
     "get_num_threads",
     "has_openmp",
     "is_available",

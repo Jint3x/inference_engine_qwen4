@@ -400,6 +400,7 @@ const q4k_backend_t q4k_backend_avx512_vnni = {
     .quantize_row_q8_0 = quantize_row_q8_0_avx512_vnni,
     .q8_0_matvec       = q8_0_matvec_avx512_vnni,
     .q8_0_matmul       = q8_0_matmul_avx512_vnni,
+    .deltanet_head     = qwen4_deltanet_head_avx512,
 };
 
 #endif /* defined(__x86_64__) || defined(_M_X64) */

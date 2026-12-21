@@ -344,6 +344,176 @@ static void q8_0_matmul_avx512(const block_q8_0 *w, const block_q8_0_act *x,
     }
 }
 
+void qwen4_deltanet_head_avx512(
+    const float *q_h, const float *k_h, const float *v_h,
+    const float *beta_h, const float *decay_h,
+    const float *s_in_h, float *s_out_h, float *out_h,
+    int t, int dk, int qk_stride, int v_stride, int b_stride) {
+    if (dk == 128) {
+        /* Qwen4 exact head_dim=128 fast path:
+         * All 8 __m512 accumulators (8 * 16 = 128 floats) for kv_mem, delta,
+         * and out_t stay 100% resident in ZMM registers across the entire i=0..127 loop. */
+        for (int step = 0; step < t; ++step) {
+            const float *src = (step == 0) ? s_in_h : s_out_h;
+            float       *dst = s_out_h;
+            const float *qt  = q_h + (size_t)step * qk_stride;
+            const float *kt  = k_h + (size_t)step * qk_stride;
+            const float *vt  = v_h + (size_t)step * v_stride;
+            float       *ot  = out_h + (size_t)step * v_stride;
+            const __m512 vd  = _mm512_set1_ps(decay_h[(size_t)step * b_stride]);
+            const __m512 vb  = _mm512_set1_ps(beta_h[(size_t)step * b_stride]);
+
+            /* Pass 1: kv_mem[0..127] = k_t^T @ src (read-only over 64 KB state) */
+            __m512 kv0 = _mm512_setzero_ps(), kv1 = _mm512_setzero_ps();
+            __m512 kv2 = _mm512_setzero_ps(), kv3 = _mm512_setzero_ps();
+            __m512 kv4 = _mm512_setzero_ps(), kv5 = _mm512_setzero_ps();
+            __m512 kv6 = _mm512_setzero_ps(), kv7 = _mm512_setzero_ps();
+
+            for (int i = 0; i < 128; ++i) {
+                const __m512 vki = _mm512_set1_ps(kt[i]);
+                const float *row = src + (size_t)i * 128;
+                kv0 = _mm512_fmadd_ps(vki, _mm512_loadu_ps(row +   0), kv0);
+                kv1 = _mm512_fmadd_ps(vki, _mm512_loadu_ps(row +  16), kv1);
+                kv2 = _mm512_fmadd_ps(vki, _mm512_loadu_ps(row +  32), kv2);
+                kv3 = _mm512_fmadd_ps(vki, _mm512_loadu_ps(row +  48), kv3);
+                kv4 = _mm512_fmadd_ps(vki, _mm512_loadu_ps(row +  64), kv4);
+                kv5 = _mm512_fmadd_ps(vki, _mm512_loadu_ps(row +  80), kv5);
+                kv6 = _mm512_fmadd_ps(vki, _mm512_loadu_ps(row +  96), kv6);
+                kv7 = _mm512_fmadd_ps(vki, _mm512_loadu_ps(row + 112), kv7);
+            }
+
+            /* delta = (v_t - d * kv_mem) * beta, kept in 8 ZMM registers */
+            const __m512 d0 = _mm512_mul_ps(_mm512_fnmadd_ps(vd, kv0, _mm512_loadu_ps(vt +   0)), vb);
+            const __m512 d1 = _mm512_mul_ps(_mm512_fnmadd_ps(vd, kv1, _mm512_loadu_ps(vt +  16)), vb);
+            const __m512 d2 = _mm512_mul_ps(_mm512_fnmadd_ps(vd, kv2, _mm512_loadu_ps(vt +  32)), vb);
+            const __m512 d3 = _mm512_mul_ps(_mm512_fnmadd_ps(vd, kv3, _mm512_loadu_ps(vt +  48)), vb);
+            const __m512 d4 = _mm512_mul_ps(_mm512_fnmadd_ps(vd, kv4, _mm512_loadu_ps(vt +  64)), vb);
+            const __m512 d5 = _mm512_mul_ps(_mm512_fnmadd_ps(vd, kv5, _mm512_loadu_ps(vt +  80)), vb);
+            const __m512 d6 = _mm512_mul_ps(_mm512_fnmadd_ps(vd, kv6, _mm512_loadu_ps(vt +  96)), vb);
+            const __m512 d7 = _mm512_mul_ps(_mm512_fnmadd_ps(vd, kv7, _mm512_loadu_ps(vt + 112)), vb);
+
+            /* Pass 2: S_new = d * src + k_t * delta^T, fused with out_t = q_t^T @ S_new */
+            __m512 o0 = _mm512_setzero_ps(), o1 = _mm512_setzero_ps();
+            __m512 o2 = _mm512_setzero_ps(), o3 = _mm512_setzero_ps();
+            __m512 o4 = _mm512_setzero_ps(), o5 = _mm512_setzero_ps();
+            __m512 o6 = _mm512_setzero_ps(), o7 = _mm512_setzero_ps();
+
+            for (int i = 0; i < 128; ++i) {
+                const __m512 vki = _mm512_set1_ps(kt[i]);
+                const __m512 vqi = _mm512_set1_ps(qt[i]);
+                const float *srow = src + (size_t)i * 128;
+                float       *drow = dst + (size_t)i * 128;
+
+                __m512 s0 = _mm512_fmadd_ps(vki, d0, _mm512_mul_ps(vd, _mm512_loadu_ps(srow +   0)));
+                __m512 s1 = _mm512_fmadd_ps(vki, d1, _mm512_mul_ps(vd, _mm512_loadu_ps(srow +  16)));
+                __m512 s2 = _mm512_fmadd_ps(vki, d2, _mm512_mul_ps(vd, _mm512_loadu_ps(srow +  32)));
+                __m512 s3 = _mm512_fmadd_ps(vki, d3, _mm512_mul_ps(vd, _mm512_loadu_ps(srow +  48)));
+                __m512 s4 = _mm512_fmadd_ps(vki, d4, _mm512_mul_ps(vd, _mm512_loadu_ps(srow +  64)));
+                __m512 s5 = _mm512_fmadd_ps(vki, d5, _mm512_mul_ps(vd, _mm512_loadu_ps(srow +  80)));
+                __m512 s6 = _mm512_fmadd_ps(vki, d6, _mm512_mul_ps(vd, _mm512_loadu_ps(srow +  96)));
+                __m512 s7 = _mm512_fmadd_ps(vki, d7, _mm512_mul_ps(vd, _mm512_loadu_ps(srow + 112)));
+
+                _mm512_storeu_ps(drow +   0, s0);
+                _mm512_storeu_ps(drow +  16, s1);
+                _mm512_storeu_ps(drow +  32, s2);
+                _mm512_storeu_ps(drow +  48, s3);
+                _mm512_storeu_ps(drow +  64, s4);
+                _mm512_storeu_ps(drow +  80, s5);
+                _mm512_storeu_ps(drow +  96, s6);
+                _mm512_storeu_ps(drow + 112, s7);
+
+                o0 = _mm512_fmadd_ps(vqi, s0, o0);
+                o1 = _mm512_fmadd_ps(vqi, s1, o1);
+                o2 = _mm512_fmadd_ps(vqi, s2, o2);
+                o3 = _mm512_fmadd_ps(vqi, s3, o3);
+                o4 = _mm512_fmadd_ps(vqi, s4, o4);
+                o5 = _mm512_fmadd_ps(vqi, s5, o5);
+                o6 = _mm512_fmadd_ps(vqi, s6, o6);
+                o7 = _mm512_fmadd_ps(vqi, s7, o7);
+            }
+
+            _mm512_storeu_ps(ot +   0, o0);
+            _mm512_storeu_ps(ot +  16, o1);
+            _mm512_storeu_ps(ot +  32, o2);
+            _mm512_storeu_ps(ot +  48, o3);
+            _mm512_storeu_ps(ot +  64, o4);
+            _mm512_storeu_ps(ot +  80, o5);
+            _mm512_storeu_ps(ot +  96, o6);
+            _mm512_storeu_ps(ot + 112, o7);
+        }
+        return;
+    }
+
+    /* Generic dk != 128 path (AVX-512 + scalar tail) */
+    float stack_buf[512];
+    float *delta = (dk <= 512) ? stack_buf : (float *)malloc((size_t)dk * sizeof(float));
+    if (!delta) return;
+
+    for (int step = 0; step < t; ++step) {
+        const float *src = (step == 0) ? s_in_h : s_out_h;
+        float       *dst = s_out_h;
+        const float *qt  = q_h + (size_t)step * qk_stride;
+        const float *kt  = k_h + (size_t)step * qk_stride;
+        const float *vt  = v_h + (size_t)step * v_stride;
+        float       *ot  = out_h + (size_t)step * v_stride;
+        const float  d   = decay_h[(size_t)step * b_stride];
+        const float  b   = beta_h[(size_t)step * b_stride];
+        const __m512 vd  = _mm512_set1_ps(d);
+        const __m512 vb  = _mm512_set1_ps(b);
+
+        memset(delta, 0, (size_t)dk * sizeof(float));
+        for (int i = 0; i < dk; ++i) {
+            const float ki = kt[i];
+            const __m512 vki = _mm512_set1_ps(ki);
+            const float *row = src + (size_t)i * dk;
+            int j = 0;
+            for (; j + 15 < dk; j += 16) {
+                __m512 a0 = _mm512_loadu_ps(delta + j);
+                a0 = _mm512_fmadd_ps(vki, _mm512_loadu_ps(row + j), a0);
+                _mm512_storeu_ps(delta + j, a0);
+            }
+            for (; j < dk; ++j) {
+                delta[j] += ki * row[j];
+            }
+        }
+        {
+            int j = 0;
+            for (; j + 15 < dk; j += 16) {
+                __m512 vv = _mm512_loadu_ps(vt + j);
+                __m512 vk = _mm512_loadu_ps(delta + j);
+                _mm512_storeu_ps(delta + j, _mm512_mul_ps(_mm512_fnmadd_ps(vd, vk, vv), vb));
+            }
+            for (; j < dk; ++j) {
+                delta[j] = (vt[j] - d * delta[j]) * b;
+            }
+        }
+
+        memset(ot, 0, (size_t)dk * sizeof(float));
+        for (int i = 0; i < dk; ++i) {
+            const float ki = kt[i];
+            const float qi = qt[i];
+            const __m512 vki = _mm512_set1_ps(ki);
+            const __m512 vqi = _mm512_set1_ps(qi);
+            const float *srow = src + (size_t)i * dk;
+            float       *drow = dst + (size_t)i * dk;
+            int j = 0;
+            for (; j + 15 < dk; j += 16) {
+                __m512 s0 = _mm512_fmadd_ps(vki, _mm512_loadu_ps(delta + j),
+                                            _mm512_mul_ps(vd, _mm512_loadu_ps(srow + j)));
+                _mm512_storeu_ps(drow + j, s0);
+                _mm512_storeu_ps(ot + j, _mm512_fmadd_ps(vqi, s0, _mm512_loadu_ps(ot + j)));
+            }
+            for (; j < dk; ++j) {
+                const float s_new = d * srow[j] + ki * delta[j];
+                drow[j] = s_new;
+                ot[j] += qi * s_new;
+            }
+        }
+    }
+
+    if (delta != stack_buf) free(delta);
+}
+
 const q4k_backend_t q4k_backend_avx512 = {
     .name              = "avx512",
     .quantize_row_q8_k = quantize_row_q8_k_avx512,
@@ -352,6 +522,7 @@ const q4k_backend_t q4k_backend_avx512 = {
     .quantize_row_q8_0 = quantize_row_q8_0_avx512,
     .q8_0_matvec       = q8_0_matvec_avx512,
     .q8_0_matmul       = q8_0_matmul_avx512,
+    .deltanet_head     = qwen4_deltanet_head_avx512,
 };
 
 #endif /* defined(__x86_64__) || defined(_M_X64) */

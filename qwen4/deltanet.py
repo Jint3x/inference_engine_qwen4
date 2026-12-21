@@ -108,19 +108,24 @@ def deltanet(x: np.ndarray, layer: int, weights, state: DeltaNetState | None = N
     # --- normalise q, k; scale q by 1/sqrt(d); pair 16 key heads with 32 value heads (tiled)
     q = l2norm(q) / F32(np.sqrt(dk))
     k = l2norm(k)
-    q = np.tile(q, (1, nv // nk, 1))                                     # head j <- key head j % 16
-    k = np.tile(k, (1, nv // nk, 1))
-
-    # --- the recurrence, one token at a time
-    S = state.ssm.copy()
-    out = np.empty((T, nv, dk), F32)
     decay = np.exp(g).astype(F32)
-    for t in range(T):
-        S *= decay[t][:, None, None]
-        kv_mem = np.einsum("hk,hkv->hv", k[t], S)                       # what S predicts for k_t
-        delta = (v[t] - kv_mem) * beta[t][:, None]
-        S += k[t][:, :, None] * delta[:, None, :]                        # rank-1 update per head
-        out[t] = np.einsum("hk,hkv->hv", q[t], S)
+
+    # --- the recurrence, one token at a time (fused C/OpenMP across value heads when available)
+    import os
+    from . import kernels
+    if os.environ.get("QWEN4_DISABLE_KERNELS") != "1" and kernels.is_available():
+        out, S = kernels.deltanet_recurrence(q, k, v, beta, decay, state.ssm)
+    else:
+        q_tiled = np.tile(q, (1, nv // nk, 1))                            # head j <- key head j % 16
+        k_tiled = np.tile(k, (1, nv // nk, 1))
+        S = state.ssm.copy()
+        out = np.empty((T, nv, dk), F32)
+        for t in range(T):
+            S *= decay[t][:, None, None]
+            kv_mem = np.einsum("hk,hkv->hv", k_tiled[t], S)               # what S predicts for k_t
+            delta = (v[t] - kv_mem) * beta[t][:, None]
+            S += k_tiled[t][:, :, None] * delta[:, None, :]               # rank-1 update per head
+            out[t] = np.einsum("hk,hkv->hv", q_tiled[t], S)
 
     # --- gated RMSNorm per head (sigmoid of z), then the output projection
     out = rms_norm_gated(out, weights.get(p + "ssm_norm.weight"), z.reshape(T, nv, dk), cfg.rms_norm_eps)

@@ -160,6 +160,56 @@ static void q8_0_matmul_scalar(const block_q8_0 *w, const block_q8_0_act *x,
     }
 }
 
+static void deltanet_head_scalar(
+    const float *q_h, const float *k_h, const float *v_h,
+    const float *beta_h, const float *decay_h,
+    const float *s_in_h, float *s_out_h, float *out_h,
+    int t, int dk, int qk_stride, int v_stride, int b_stride) {
+    float stack_buf[512];
+    float *delta = (dk <= 512) ? stack_buf : (float *)malloc((size_t)dk * sizeof(float));
+    if (!delta) return;
+
+    for (int step = 0; step < t; ++step) {
+        const float *src = (step == 0) ? s_in_h : s_out_h;
+        float       *dst = s_out_h;
+        const float *qt  = q_h + (size_t)step * qk_stride;
+        const float *kt  = k_h + (size_t)step * qk_stride;
+        const float *vt  = v_h + (size_t)step * v_stride;
+        float       *ot  = out_h + (size_t)step * v_stride;
+        const float  d   = decay_h[(size_t)step * b_stride];
+        const float  b   = beta_h[(size_t)step * b_stride];
+
+        /* Pass 1: kv_mem = k_t^T @ src (read-only over S), then delta = (v_t - d*kv_mem) * beta */
+        memset(delta, 0, (size_t)dk * sizeof(float));
+        for (int i = 0; i < dk; ++i) {
+            const float ki = kt[i];
+            const float *row = src + (size_t)i * dk;
+            for (int j = 0; j < dk; ++j) {
+                delta[j] += ki * row[j];
+            }
+        }
+        for (int j = 0; j < dk; ++j) {
+            delta[j] = (vt[j] - d * delta[j]) * b;
+        }
+
+        /* Pass 2: S_new = d * src + k_t * delta^T, fused with out_t = q_t^T @ S_new */
+        memset(ot, 0, (size_t)dk * sizeof(float));
+        for (int i = 0; i < dk; ++i) {
+            const float ki = kt[i];
+            const float qi = qt[i];
+            const float *srow = src + (size_t)i * dk;
+            float       *drow = dst + (size_t)i * dk;
+            for (int j = 0; j < dk; ++j) {
+                const float s_new = d * srow[j] + ki * delta[j];
+                drow[j] = s_new;
+                ot[j] += qi * s_new;
+            }
+        }
+    }
+
+    if (delta != stack_buf) free(delta);
+}
+
 const q4k_backend_t q4k_backend_scalar = {
     .name              = "scalar",
     .quantize_row_q8_k = quantize_row_q8_k_scalar,
@@ -168,4 +218,5 @@ const q4k_backend_t q4k_backend_scalar = {
     .quantize_row_q8_0 = quantize_row_q8_0_scalar,
     .q8_0_matvec       = q8_0_matvec_scalar,
     .q8_0_matmul       = q8_0_matmul_scalar,
+    .deltanet_head     = deltanet_head_scalar,
 };

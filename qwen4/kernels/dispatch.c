@@ -971,3 +971,41 @@ void qwen4_swiglu_q8_0(const float *x_f32,
     if (gate != stack_gate) free(gate);
     if (up   != stack_up)   free(up);
 }
+
+void qwen4_deltanet_recurrence(const float *q, const float *k, const float *v,
+                               const float *beta, const float *decay,
+                               const float *s_in, float *s_out, float *out,
+                               int t, int nk, int nv, int dk) {
+    if (nv <= 0 || nk <= 0 || dk <= 0) return;
+    const size_t head_elems = (size_t)dk * (size_t)dk;
+    if (t <= 0) {
+        if (s_out != s_in) {
+            memcpy(s_out, s_in, (size_t)nv * head_elems * sizeof(float));
+        }
+        return;
+    }
+
+    const q4k_backend_t *be = get_backend();
+    const int qk_stride = nk * dk;
+    const int v_stride  = nv * dk;
+
+#ifdef _OPENMP
+    const int n_threads = qwen4_get_num_threads();
+    const int use_omp = (nv > 1 && n_threads > 1 &&
+                         (size_t)t * (size_t)nv * head_elems >= 32768u);
+    #pragma omp parallel for schedule(static) num_threads(n_threads) if(use_omp)
+#endif
+    for (int h = 0; h < nv; ++h) {
+        const int hk = h % nk;
+        be->deltanet_head(
+            q + (size_t)hk * dk,
+            k + (size_t)hk * dk,
+            v + (size_t)h * dk,
+            beta + h,
+            decay + h,
+            s_in + (size_t)h * head_elems,
+            s_out + (size_t)h * head_elems,
+            out + (size_t)h * dk,
+            t, dk, qk_stride, v_stride, nv);
+    }
+}

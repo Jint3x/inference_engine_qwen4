@@ -379,6 +379,101 @@ static void q8_0_matmul_avx2(const block_q8_0 *w, const block_q8_0_act *x,
     }
 }
 
+static void deltanet_head_avx2(
+    const float *q_h, const float *k_h, const float *v_h,
+    const float *beta_h, const float *decay_h,
+    const float *s_in_h, float *s_out_h, float *out_h,
+    int t, int dk, int qk_stride, int v_stride, int b_stride) {
+    float stack_buf[512];
+    float *delta = (dk <= 512) ? stack_buf : (float *)malloc((size_t)dk * sizeof(float));
+    if (!delta) return;
+
+    for (int step = 0; step < t; ++step) {
+        const float *src = (step == 0) ? s_in_h : s_out_h;
+        float       *dst = s_out_h;
+        const float *qt  = q_h + (size_t)step * qk_stride;
+        const float *kt  = k_h + (size_t)step * qk_stride;
+        const float *vt  = v_h + (size_t)step * v_stride;
+        float       *ot  = out_h + (size_t)step * v_stride;
+        const float  d   = decay_h[(size_t)step * b_stride];
+        const float  b   = beta_h[(size_t)step * b_stride];
+        const __m256 vd  = _mm256_set1_ps(d);
+        const __m256 vb  = _mm256_set1_ps(b);
+
+        /* Pass 1: kv_mem = k_t^T @ src */
+        memset(delta, 0, (size_t)dk * sizeof(float));
+        for (int i = 0; i < dk; ++i) {
+            const float ki = kt[i];
+            const __m256 vki = _mm256_set1_ps(ki);
+            const float *row = src + (size_t)i * dk;
+            int j = 0;
+            for (; j + 15 < dk; j += 16) {
+                __m256 a0 = _mm256_loadu_ps(delta + j);
+                __m256 a1 = _mm256_loadu_ps(delta + j + 8);
+                a0 = _mm256_fmadd_ps(vki, _mm256_loadu_ps(row + j), a0);
+                a1 = _mm256_fmadd_ps(vki, _mm256_loadu_ps(row + j + 8), a1);
+                _mm256_storeu_ps(delta + j, a0);
+                _mm256_storeu_ps(delta + j + 8, a1);
+            }
+            for (; j + 7 < dk; j += 8) {
+                __m256 a0 = _mm256_loadu_ps(delta + j);
+                a0 = _mm256_fmadd_ps(vki, _mm256_loadu_ps(row + j), a0);
+                _mm256_storeu_ps(delta + j, a0);
+            }
+            for (; j < dk; ++j) {
+                delta[j] += ki * row[j];
+            }
+        }
+        {
+            int j = 0;
+            for (; j + 7 < dk; j += 8) {
+                __m256 vv = _mm256_loadu_ps(vt + j);
+                __m256 vk = _mm256_loadu_ps(delta + j);
+                __m256 dv = _mm256_mul_ps(_mm256_fnmadd_ps(vd, vk, vv), vb);
+                _mm256_storeu_ps(delta + j, dv);
+            }
+            for (; j < dk; ++j) {
+                delta[j] = (vt[j] - d * delta[j]) * b;
+            }
+        }
+
+        /* Pass 2: S_new = d * src + k_t * delta^T, fused with out_t = q_t^T @ S_new */
+        memset(ot, 0, (size_t)dk * sizeof(float));
+        for (int i = 0; i < dk; ++i) {
+            const float ki = kt[i];
+            const float qi = qt[i];
+            const __m256 vki = _mm256_set1_ps(ki);
+            const __m256 vqi = _mm256_set1_ps(qi);
+            const float *srow = src + (size_t)i * dk;
+            float       *drow = dst + (size_t)i * dk;
+            int j = 0;
+            for (; j + 15 < dk; j += 16) {
+                __m256 s0 = _mm256_fmadd_ps(vki, _mm256_loadu_ps(delta + j),
+                                            _mm256_mul_ps(vd, _mm256_loadu_ps(srow + j)));
+                __m256 s1 = _mm256_fmadd_ps(vki, _mm256_loadu_ps(delta + j + 8),
+                                            _mm256_mul_ps(vd, _mm256_loadu_ps(srow + j + 8)));
+                _mm256_storeu_ps(drow + j, s0);
+                _mm256_storeu_ps(drow + j + 8, s1);
+                _mm256_storeu_ps(ot + j,     _mm256_fmadd_ps(vqi, s0, _mm256_loadu_ps(ot + j)));
+                _mm256_storeu_ps(ot + j + 8, _mm256_fmadd_ps(vqi, s1, _mm256_loadu_ps(ot + j + 8)));
+            }
+            for (; j + 7 < dk; j += 8) {
+                __m256 s0 = _mm256_fmadd_ps(vki, _mm256_loadu_ps(delta + j),
+                                            _mm256_mul_ps(vd, _mm256_loadu_ps(srow + j)));
+                _mm256_storeu_ps(drow + j, s0);
+                _mm256_storeu_ps(ot + j, _mm256_fmadd_ps(vqi, s0, _mm256_loadu_ps(ot + j)));
+            }
+            for (; j < dk; ++j) {
+                const float s_new = d * srow[j] + ki * delta[j];
+                drow[j] = s_new;
+                ot[j] += qi * s_new;
+            }
+        }
+    }
+
+    if (delta != stack_buf) free(delta);
+}
+
 const q4k_backend_t q4k_backend_avx2 = {
     .name              = "avx2",
     .quantize_row_q8_k = quantize_row_q8_k_avx2,
@@ -387,6 +482,7 @@ const q4k_backend_t q4k_backend_avx2 = {
     .quantize_row_q8_0 = quantize_row_q8_0_avx2,
     .q8_0_matvec       = q8_0_matvec_avx2,
     .q8_0_matmul       = q8_0_matmul_avx2,
+    .deltanet_head     = deltanet_head_avx2,
 };
 
 #endif /* defined(__x86_64__) || defined(_M_X64) */

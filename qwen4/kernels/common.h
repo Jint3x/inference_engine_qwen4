@@ -4,6 +4,7 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define QK_K 256
@@ -118,6 +119,17 @@ typedef void (*q8_0_matvec_fn)(const block_q8_0 *w, const block_q8_0_act *x,
 typedef void (*q8_0_matmul_fn)(const block_q8_0 *w, const block_q8_0_act *x,
                                float *y, int t, int m, int k, int ldy);
 
+typedef void (*deltanet_head_fn)(
+    const float *q_h,
+    const float *k_h,
+    const float *v_h,
+    const float *beta_h,
+    const float *decay_h,
+    const float *s_in_h,
+    float       *s_out_h,
+    float       *out_h,
+    int t, int dk, int qk_stride, int v_stride, int b_stride);
+
 typedef struct {
     const char          *name;
     quantize_row_q8_k_fn quantize_row_q8_k;
@@ -126,6 +138,7 @@ typedef struct {
     quantize_row_q8_0_fn quantize_row_q8_0;
     q8_0_matvec_fn       q8_0_matvec;
     q8_0_matmul_fn       q8_0_matmul;
+    deltanet_head_fn     deltanet_head;
 } q4k_backend_t;
 
 /* Always-available portable scalar backend. */
@@ -136,6 +149,12 @@ extern const q4k_backend_t q4k_backend_scalar;
 extern const q4k_backend_t q4k_backend_avx2;
 extern const q4k_backend_t q4k_backend_avx512;
 extern const q4k_backend_t q4k_backend_avx512_vnni;
+
+void qwen4_deltanet_head_avx512(
+    const float *q_h, const float *k_h, const float *v_h,
+    const float *beta_h, const float *decay_h,
+    const float *s_in_h, float *s_out_h, float *out_h,
+    int t, int dk, int qk_stride, int v_stride, int b_stride);
 #endif
 
 /* Public C API exported by dispatch.c */
@@ -175,5 +194,10 @@ void qwen4_q8_0_matmul_f32(const void *w_q8_0, const float *x_f32,
 void qwen4_swiglu_q8_0(const float *x_f32,
                        const void *w_gate, const void *w_up, const void *w_down,
                        float *out_f32, int t, int m, int k);
+
+void qwen4_deltanet_recurrence(const float *q, const float *k, const float *v,
+                               const float *beta, const float *decay,
+                               const float *s_in, float *s_out, float *out,
+                               int t, int nk, int nv, int dk);
 
 #endif /* QWEN4_KERNELS_COMMON_H */

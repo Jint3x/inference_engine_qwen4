@@ -464,3 +464,100 @@ def test_moe_block_end_to_end_weightstore_opt_a_b_c(tmp_path, monkeypatch):
             # Accuracy against float32 dequantized reference
             assert _rel_l2(out_1t, ref_f32) < 2e-2
             assert _cosine(out_1t, ref_f32) > 0.9998
+
+
+def _deltanet_recurrence_numpy(q, k, v, beta, decay, s_in):
+    t, nk, dk = q.shape
+    nv = v.shape[1]
+    q_tiled = np.tile(q, (1, nv // nk, 1))
+    k_tiled = np.tile(k, (1, nv // nk, 1))
+    s = s_in.copy()
+    out = np.empty((t, nv, dk), dtype=np.float32)
+    for step in range(t):
+        s *= decay[step][:, None, None]
+        kv_mem = np.einsum("hk,hkv->hv", k_tiled[step], s)
+        delta = (v[step] - kv_mem) * beta[step][:, None]
+        s += k_tiled[step][:, :, None] * delta[:, None, :]
+        out[step] = np.einsum("hk,hkv->hv", q_tiled[step], s)
+    return out, s
+
+
+@pytest.mark.parametrize("T,nk,nv,dk", [
+    (1, 16, 32, 128),    # Qwen4 decode exact shape (hits AVX-512 dk==128 fast path)
+    (8, 16, 32, 128),    # Qwen4 prefill exact shape
+    (5, 4, 8, 37),       # non-multiple-of-16 head_dim (scalar tail)
+    (3, 4, 4, 16),       # nk == nv
+])
+def test_deltanet_recurrence_accuracy_isa_and_determinism(T, nk, nv, dk):
+    """Fused C/OpenMP DeltaNet recurrence matches NumPy reference across all ISAs
+    and is 0-ULP deterministic across thread counts 1, 2, 4 without mutating s_in."""
+    rng = np.random.default_rng(1000 + T + nv + dk)
+    q = (rng.standard_normal((T, nk, dk)) * 0.1).astype(np.float32)
+    k = (rng.standard_normal((T, nk, dk)) * 0.1).astype(np.float32)
+    v = (rng.standard_normal((T, nv, dk)) * 0.5).astype(np.float32)
+    beta = rng.uniform(0.05, 0.95, (T, nv)).astype(np.float32)
+    decay = rng.uniform(0.7, 0.99, (T, nv)).astype(np.float32)
+    s_in = (rng.standard_normal((nv, dk, dk)) * 0.2).astype(np.float32)
+    s_in_copy = s_in.copy()
+
+    ref_out, ref_s = _deltanet_recurrence_numpy(q, k, v, beta, decay, s_in)
+
+    for isa in kernels.available_isas():
+        kernels.set_isa(isa)
+        kernels.set_num_threads(1)
+        out_1t, s_1t = kernels.deltanet_recurrence(q, k, v, beta, decay, s_in)
+        assert np.array_equal(s_in, s_in_copy), "s_in must not be mutated"
+        assert _rel_l2(out_1t, ref_out) < 1e-5, f"ISA={isa} out rel_l2={_rel_l2(out_1t, ref_out)}"
+        assert _rel_l2(s_1t, ref_s) < 1e-5, f"ISA={isa} state rel_l2={_rel_l2(s_1t, ref_s)}"
+
+        for n_threads in (2, 4):
+            kernels.set_num_threads(n_threads)
+            out_nt, s_nt = kernels.deltanet_recurrence(q, k, v, beta, decay, s_in)
+            assert np.array_equal(out_nt, out_1t), f"ISA={isa} T={T} out mismatch at {n_threads}T"
+            assert np.array_equal(s_nt, s_1t), f"ISA={isa} T={T} state mismatch at {n_threads}T"
+
+
+def test_deltanet_split_prompt_and_disable_kernels(monkeypatch):
+    """Split prompt equals whole prompt in C/OpenMP DeltaNet, and QWEN4_DISABLE_KERNELS=1
+    falls back to the pure NumPy recurrence."""
+    from qwen4.config import Qwen4Config
+    from qwen4.deltanet import deltanet
+
+    cfg = Qwen4Config(
+        hidden_size=256,
+        ssm_qk_heads=4,
+        ssm_v_heads=8,
+        ssm_head_dim=32,
+        ssm_inner_size=256,
+        ssm_conv_kernel=4,
+    )
+    rng = np.random.default_rng(777)
+    p = "blk.0."
+    w_dict = {
+        p + "attn_qkv_gate.weight": (rng.standard_normal((128 + 128 + 256 + 256, 256)) * 0.05).astype(np.float32),
+        p + "ssm_beta_alpha.weight": (rng.standard_normal((16, 256)) * 0.05).astype(np.float32),
+        p + "ssm_a": -np.exp(rng.standard_normal(8) * 0.5).astype(np.float32),
+        p + "ssm_dt.bias": (rng.standard_normal(8) * 0.5).astype(np.float32),
+        p + "ssm_conv1d.weight": (rng.standard_normal((512, 4)) * 0.3).astype(np.float32),
+        p + "ssm_norm.weight": (1.0 + rng.standard_normal(32) * 0.1).astype(np.float32),
+        p + "ssm_out.weight": (rng.standard_normal((256, 256)) * 0.05).astype(np.float32),
+    }
+
+    class _W:
+        def get(self, name):
+            return w_dict[name]
+
+    x = rng.standard_normal((9, 256)).astype(np.float32)
+
+    kernels.set_num_threads(4)
+    whole, s_whole = deltanet(x, 0, _W(), None, cfg)
+    y_a, st = deltanet(x[:3], 0, _W(), None, cfg)
+    y_b, s_split = deltanet(x[3:], 0, _W(), st, cfg)
+    assert _rel_l2(np.concatenate([y_a, y_b], axis=0), whole) < 1e-5
+    assert _rel_l2(s_split.ssm, s_whole.ssm) < 1e-5
+
+    monkeypatch.setenv("QWEN4_DISABLE_KERNELS", "1")
+    ref_whole, ref_s = deltanet(x, 0, _W(), None, cfg)
+    assert _rel_l2(whole, ref_whole) < 1e-5
+    assert _rel_l2(s_whole.ssm, ref_s.ssm) < 1e-5
+
