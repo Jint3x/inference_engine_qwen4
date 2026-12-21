@@ -77,3 +77,39 @@ def test_generate_max_tokens_and_no_tokenizer(monkeypatch):
     calls = scripted(monkeypatch, [1, 1, 1, 1])
     out, text, _ = G.generate([5], None, None, max_new_tokens=2)
     assert out == [1, 1] and text is None and len(calls) == 2   # no wasted forward at the end
+
+
+def test_tokenizer_from_gguf(tmp_path):
+    """Qwen4BPE.from_gguf() decodes GPT-2 byte-mapped tokens, CONTROL specials, and PAD slots."""
+    import struct
+    from qwen4.tokenizer import Qwen4BPE, _gpt2_char_to_byte
+
+    byte_to_char = {b: c for c, b in _gpt2_char_to_byte().items()}
+    # 256 single-byte tokens + 1 merged token "hi" + 1 CONTROL special + 1 UNUSED PAD slot
+    tokens = [byte_to_char[b] for b in range(256)] + ["hi", "<|im_end|>", "[PAD258]"]
+    types = [1] * 257 + [3, 5]
+
+    def enc_str(s: str) -> bytes:
+        raw = s.encode("utf-8")
+        return struct.pack("<Q", len(raw)) + raw
+
+    buf = bytearray(b"GGUF")
+    buf += struct.pack("<IQQ", 3, 0, 2)  # version=3, n_tensors=0, n_kv=2
+    buf += enc_str("tokenizer.ggml.tokens") + struct.pack("<IIQ", 9, 8, len(tokens))
+    for s in tokens:
+        buf += enc_str(s)
+    buf += enc_str("tokenizer.ggml.token_type") + struct.pack("<IIQ", 9, 5, len(types))
+    for tt in types:
+        buf += struct.pack("<i", tt)
+
+    gguf_file = tmp_path / "mini_vocab.gguf"
+    gguf_file.write_bytes(buf)
+
+    tok = Qwen4BPE.from_gguf(str(gguf_file))
+    assert tok.encode("hi", allow_special=False) == [256]
+    assert tok.decode([256]) == "hi"
+    assert tok.special["<|im_end|>"] == 257
+    assert tok.special["<|reserved_token_258|>"] == 258
+    assert tok.encode("hi<|im_end|>", allow_special=True) == [256, 257]
+    assert tok.encode("<|im_end|>", allow_special=False) != [257]
+

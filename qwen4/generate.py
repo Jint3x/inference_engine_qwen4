@@ -15,8 +15,12 @@ which holds back bytes until each UTF-8 character is complete.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import time
+
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
 
 import numpy as np
 
@@ -101,7 +105,8 @@ def main(argv=None) -> int:
     ap.add_argument("prompt")
     ap.add_argument("--model", default="/home/user/models/qwen4-35b-a3b-q4_k_m/"
                                        "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf")
-    ap.add_argument("--vocab", default="/home/user/tokenizer/source/tiktoken.model")
+    ap.add_argument("--vocab", default=None,
+                    help="Path to tiktoken.model (defaults to the vocab embedded in --model GGUF)")
     ap.add_argument("--max-new-tokens", type=int, default=32)
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--top-p", type=float, default=1.0)
@@ -116,7 +121,7 @@ def main(argv=None) -> int:
     from .tokenizer import Qwen4BPE
     from .weights import WeightStore
 
-    tok = Qwen4BPE(args.vocab)
+    tok = Qwen4BPE(args.vocab) if args.vocab else Qwen4BPE.from_gguf(args.model)
     if args.raw:
         ids = tok.encode(args.prompt, allow_special=False)
     else:
