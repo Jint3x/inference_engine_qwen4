@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from .config import CONFIG
-from .layers import F32, linear, rms_norm, sigmoid, softmax
+from .layers import F32, linear_weight, rms_norm, sigmoid, softmax
 
 
 # ----------------------------------------------------------------------------
@@ -164,9 +164,9 @@ def indexer(x, cos, sin, layer, weights, cache: AttentionCache, query_index, cfg
     hd, nh = cfg.indexer_head_dim, cfg.indexer_heads
     group = cfg.compress_ratios[3]
 
-    q = linear(x, weights.get(p + "indexer.q_proj.weight")).reshape(T, nh, hd)
+    q = linear_weight(x, weights, p + "indexer.q_proj.weight").reshape(T, nh, hd)
     q = apply_rope(rms_norm(q, weights.get(p + "indexer.q_norm.weight"), eps), cos, sin)
-    k_raw = linear(x, weights.get(p + "indexer.k_proj.weight"))         # (T, 128), pooled raw
+    k_raw = linear_weight(x, weights, p + "indexer.k_proj.weight")      # (T, 128), pooled raw
 
     # append the new raw keys to the unfinished group, compress every group that completes
     pending = np.concatenate([cache.idx_tail, k_raw])
@@ -207,12 +207,12 @@ def attention(x: np.ndarray, layer: int, weights, cache: AttentionCache | None =
     cos, sin = rope_cos_sin(positions, cfg)
 
     # q_proj gives [q | gate] for each head: (T, 16, 512) -> two (T, 16, 256)
-    qg = linear(x, weights.get(p + "attn_q.weight")).reshape(T, H, 2 * D)
+    qg = linear_weight(x, weights, p + "attn_q.weight").reshape(T, H, 2 * D)
     q, gate = qg[..., :D], qg[..., D:].reshape(T, H * D)
     q = apply_rope(rms_norm(q, weights.get(p + "attn_q_norm.weight"), eps), cos, sin)
-    k = linear(x, weights.get(p + "attn_k.weight")).reshape(T, KV, D)
+    k = linear_weight(x, weights, p + "attn_k.weight").reshape(T, KV, D)
     k = apply_rope(rms_norm(k, weights.get(p + "attn_k_norm.weight"), eps), cos, sin)
-    v = linear(x, weights.get(p + "attn_v.weight")).reshape(T, KV, D)
+    v = linear_weight(x, weights, p + "attn_v.weight").reshape(T, KV, D)
 
     mask = indexer(x, cos, sin, layer, weights, cache, query_index, cfg)   # (T, N)
     cache.k = np.concatenate([cache.k, k])
@@ -228,4 +228,4 @@ def attention(x: np.ndarray, layer: int, weights, cache: AttentionCache | None =
     out = np.einsum("htn,nhd->thd", probs, V).reshape(T, H * D)
 
     out = out * sigmoid(gate)                                             # per-feature output gate
-    return linear(out, weights.get(p + "attn_output.weight")).astype(F32, copy=False), cache
+    return linear_weight(out, weights, p + "attn_output.weight").astype(F32, copy=False), cache

@@ -31,7 +31,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .config import CONFIG
-from .layers import F32, linear, rms_norm_gated, sigmoid, silu, softplus
+from .layers import F32, linear_weight, rms_norm_gated, sigmoid, silu, softplus
 
 
 @dataclass
@@ -90,9 +90,9 @@ def deltanet(x: np.ndarray, layer: int, weights, state: DeltaNetState | None = N
         state = DeltaNetState.zeros(cfg)
 
     # --- input projections (one fused matmul each, as stored in the file)
-    qkvz = linear(x, weights.get(p + "attn_qkv_gate.weight"))
+    qkvz = linear_weight(x, weights, p + "attn_qkv_gate.weight")
     qkv, z = qkvz[:, :2 * key_dim + value_dim], qkvz[:, 2 * key_dim + value_dim:]
-    ba = linear(x, weights.get(p + "ssm_beta_alpha.weight"))
+    ba = linear_weight(x, weights, p + "ssm_beta_alpha.weight")
     b, a = ba[:, :nv], ba[:, nv:]
 
     # --- short convolution over time mixes each channel with its 3 predecessors
@@ -124,5 +124,5 @@ def deltanet(x: np.ndarray, layer: int, weights, state: DeltaNetState | None = N
 
     # --- gated RMSNorm per head (sigmoid of z), then the output projection
     out = rms_norm_gated(out, weights.get(p + "ssm_norm.weight"), z.reshape(T, nv, dk), cfg.rms_norm_eps)
-    y = linear(out.reshape(T, value_dim), weights.get(p + "ssm_out.weight"))
+    y = linear_weight(out.reshape(T, value_dim), weights, p + "ssm_out.weight")
     return y.astype(F32, copy=False), DeltaNetState(conv_state, S)

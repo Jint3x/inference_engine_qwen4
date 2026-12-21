@@ -95,9 +95,77 @@ static void q4_k_q8_k_matmul_scalar(const block_q4_K *w, const block_q8_K *x,
     }
 }
 
+static void quantize_row_q8_0_scalar(const float *x, block_q8_0_act *y, int k) {
+    const int nb = k / QK8_0;
+    for (int i = 0; i < nb; ++i) {
+        const float *xb = x + (size_t)i * QK8_0;
+        float amax = 0.0f;
+        for (int j = 0; j < QK8_0; ++j) {
+            float ax = fabsf(xb[j]);
+            if (ax > amax) {
+                amax = ax;
+            }
+        }
+        if (amax == 0.0f) {
+            y[i].d = 0.0f;
+            memset(y[i].qs, 0, sizeof(y[i].qs));
+            continue;
+        }
+        const float iscale = 127.0f / amax;
+        y[i].d = amax / 127.0f;
+
+        for (int j = 0; j < QK8_0; ++j) {
+            long v = lrintf(xb[j] * iscale);
+            if (v > 127) v = 127;
+            if (v < -127) v = -127;
+            y[i].qs[j] = (int8_t)v;
+        }
+    }
+}
+
+static inline float vec_dot_q8_0_scalar(const block_q8_0 *w,
+                                        const block_q8_0_act *x,
+                                        int nb) {
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        const float dx = x[i].d;
+        if (dx == 0.0f) {
+            continue;
+        }
+        const float dw = fp16_to_fp32_scalar(w[i].d);
+        int32_t sumi = 0;
+        const int8_t *wq = w[i].qs;
+        const int8_t *xq = x[i].qs;
+        for (int j = 0; j < QK8_0; ++j) {
+            sumi += (int32_t)wq[j] * (int32_t)xq[j];
+        }
+        sumf += (dw * dx) * (float)sumi;
+    }
+    return sumf;
+}
+
+static void q8_0_matvec_scalar(const block_q8_0 *w, const block_q8_0_act *x,
+                               float *y, int m, int k) {
+    const int nb = k / QK8_0;
+    for (int row = 0; row < m; ++row) {
+        y[row] = vec_dot_q8_0_scalar(w + (size_t)row * nb, x, nb);
+    }
+}
+
+static void q8_0_matmul_scalar(const block_q8_0 *w, const block_q8_0_act *x,
+                               float *y, int t, int m, int k) {
+    const int nb = k / QK8_0;
+    for (int tok = 0; tok < t; ++tok) {
+        q8_0_matvec_scalar(w, x + (size_t)tok * nb, y + (size_t)tok * m, m, k);
+    }
+}
+
 const q4k_backend_t q4k_backend_scalar = {
     .name              = "scalar",
     .quantize_row_q8_k = quantize_row_q8_k_scalar,
     .matvec            = q4_k_q8_k_matvec_scalar,
     .matmul            = q4_k_q8_k_matmul_scalar,
+    .quantize_row_q8_0 = quantize_row_q8_0_scalar,
+    .q8_0_matvec       = q8_0_matvec_scalar,
+    .q8_0_matmul       = q8_0_matmul_scalar,
 };

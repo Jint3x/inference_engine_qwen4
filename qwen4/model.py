@@ -25,7 +25,7 @@ import numpy as np
 from .attention import AttentionCache, attention
 from .config import CONFIG
 from .deltanet import DeltaNetState, deltanet
-from .layers import F32, hc_expand, hc_inject, hc_mix, linear, moe_block
+from .layers import F32, hc_expand, hc_inject, hc_mix_weights, linear_weight, moe_block
 from .ple import PLEState, ple
 
 TOKEN_EMBD = "token_embd.weight"
@@ -43,7 +43,7 @@ def embed(ids, weights) -> np.ndarray:
 def lm_head(hidden: np.ndarray, weights, name: str = OUTPUT) -> np.ndarray:
     """(T, 2048) -> logits (T, 248320). The head is NOT tied to the embedding
     (tie_word_embeddings = false); it is its own Q8_0 matrix."""
-    return linear(np.asarray(hidden, dtype=F32), weights.get(name))
+    return linear_weight(np.asarray(hidden, dtype=F32), weights, name)
 
 
 # ----------------------------------------------------------------------------
@@ -67,8 +67,7 @@ def decoder_layer(hyper: np.ndarray, ids: np.ndarray, layer: int, weights, cache
         hyper = hyper + add
 
     # token mixer: DeltaNet or QSA attention
-    x, hyper, w = hc_mix(hyper, weights.get(p + "hc_attn_norm.weight"), weights.get(p + "hc_attn_down_inject.weight"),
-                         weights.get(p + "hc_attn_up.weight"), eps, cfg.hc_count)
+    x, hyper, w = hc_mix_weights(hyper, weights, p + "hc_attn_", eps, cfg.hc_count)
     if cfg.recurrent_layers[layer]:
         y, cache.layers[layer] = deltanet(x, layer, weights, cache.layers[layer], cfg)
     else:
@@ -76,8 +75,7 @@ def decoder_layer(hyper: np.ndarray, ids: np.ndarray, layer: int, weights, cache
     hyper = hc_inject(hyper, y, w)
 
     # channel mixer: mixture of experts
-    x, hyper, w = hc_mix(hyper, weights.get(p + "hc_ffn_norm.weight"), weights.get(p + "hc_ffn_down_inject.weight"),
-                         weights.get(p + "hc_ffn_up.weight"), eps, cfg.hc_count)
+    x, hyper, w = hc_mix_weights(hyper, weights, p + "hc_ffn_", eps, cfg.hc_count)
     y = moe_block(x, layer, weights, cfg.n_experts_used)
     return hc_inject(hyper, y, w)
 
@@ -109,8 +107,7 @@ def forward(ids, weights, cache: ModelCache | None = None, cfg=CONFIG, logits: s
             progress(layer, time.perf_counter() - t0)
     cache.length += T
 
-    mixed = hc_mix(hyper, weights.get("output_hc_norm.weight"), weights.get("output_hc_down.weight"),
-                   weights.get("output_hc_up.weight"), cfg.rms_norm_eps, cfg.hc_count, with_inject=False)
+    mixed = hc_mix_weights(hyper, weights, "output_hc_", cfg.rms_norm_eps, cfg.hc_count, with_inject=False)
     if logits == "none":
         return mixed, cache
     if logits == "last":

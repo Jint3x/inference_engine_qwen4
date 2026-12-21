@@ -23,6 +23,7 @@ process ends up at 9.6 GB RSS after a ~5 s load; budget 0 gives 3.2 GB RSS.
 """
 from __future__ import annotations
 
+import os
 import re
 
 import numpy as np
@@ -36,6 +37,14 @@ ENGRAM = "per_layer_token_embd.weight"
 OUTPUT = "output.weight"
 _ROUTED = re.compile(r"\.ffn_(gate|up|down)_exps\.")
 PRIORITY = ("shared_expert", "dense", "output")   # load order of the resident candidates
+
+
+def _default_quantized_dense() -> bool:
+    """Keep 2-D Q8_0 dense weights quantized in RAM when fused kernels are enabled."""
+    if os.environ.get("QWEN4_DISABLE_KERNELS") == "1":
+        return False
+    from . import kernels
+    return kernels.is_available()
 
 
 def kind(name: str) -> str:
@@ -66,26 +75,34 @@ def load_order(model) -> list[str]:
 
 
 class WeightStore:
-    """Hands out float32 weights of a GGUFModel, keeping what it can in RAM."""
+    """Hands out float32 or raw quantized weights of a GGUFModel, keeping what it can in RAM."""
 
-    def __init__(self, model, budget_bytes: int = DEFAULT_BUDGET):
+    def __init__(self, model, budget_bytes: int = DEFAULT_BUDGET,
+                 quantized_dense: bool | None = None):
         self.model = model
         self.budget = budget_bytes
+        self.quantized_dense = (
+            _default_quantized_dense() if quantized_dense is None else bool(quantized_dense)
+        )
         self.resident: dict[str, np.ndarray] = {}   # name -> float32, ready to use
         self.packed: dict[str, np.ndarray] = {}     # name -> quantized bytes (uint8) in RAM
         used, full = 0, False
         for name in load_order(model):
-            size = 4 * model.tensors[name].n_elements
+            t = model.tensors[name]
+            if self.quantized_dense and t.type_name == "Q8_0" and len(t.dims) == 2 and t.dims[0] % 32 == 0:
+                self.packed[name] = self._read_bytes(name)
+                continue
+            size = 4 * t.n_elements
             full = full or used + size > budget_bytes
             if full:
                 self.packed[name] = self._read_bytes(name)
             else:
-                t = model.tensors[name]
                 w = dequant.dequantize(self._read_bytes(name), t.type_name, t.dims)
                 w.flags.writeable = False            # shared by every caller: no edits
                 self.resident[name] = w
                 used += size
-        self.packed[TOKEN_EMBD] = self._read_bytes(TOKEN_EMBD)
+        if TOKEN_EMBD in model.tensors:
+            self.packed[TOKEN_EMBD] = self._read_bytes(TOKEN_EMBD)
 
     def _read_bytes(self, name: str) -> np.ndarray:
         """A tensor's quantized bytes, copied into RAM with one sequential file read.
@@ -118,6 +135,18 @@ class WeightStore:
             raise ValueError(f"{name} is a {kind(name)} tensor: use rows() or expert(), not get()")
         t = self.model.tensors[name]
         return dequant.dequantize(self.packed[name], t.type_name, t.dims)
+
+    def get_raw(self, name: str) -> tuple[memoryview, str, tuple[int, int]] | None:
+        """Raw quantized bytes for a 2-D packed dense tensor: (raw, type_name, (n_rows, cols)),
+        or None when resident as float32 or quantized dense mode is disabled."""
+        if (not self.quantized_dense or name in self.resident
+                or name not in self.packed or kind(name) not in PRIORITY):
+            return None
+        t = self.model.tensors[name]
+        if len(t.dims) != 2:
+            return None
+        cols, n_rows = t.dims
+        return memoryview(self.packed[name]).cast("B"), t.type_name, (n_rows, cols)
 
     def rows(self, name: str, ids) -> np.ndarray:
         """Rows `ids` of a 2-D tensor (token ids, engram rows) -> float32 (*ids.shape, row_len)."""
@@ -197,6 +226,15 @@ class OnDemandWeights:
         if self.cache is not None:
             self.cache[name] = w
         return w
+
+    def get_raw(self, name: str) -> tuple[memoryview, str, tuple[int, int]] | None:
+        if kind(name) not in PRIORITY:
+            return None
+        t = self.model.tensors[name]
+        if len(t.dims) != 2:
+            return None
+        cols, n_rows = t.dims
+        return self.model.raw(name), t.type_name, (n_rows, cols)
 
     def rows(self, name: str, ids) -> np.ndarray:
         t = self.model.tensors[name]

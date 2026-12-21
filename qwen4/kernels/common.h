@@ -8,6 +8,7 @@
 
 #define QK_K 256
 #define K_SCALE_SIZE 12
+#define QK8_0 32
 
 /* Exact GGUF / ggml Q4_K block layout (144 bytes per 256 weights). */
 typedef struct {
@@ -27,6 +28,24 @@ typedef struct {
 } block_q8_K;
 
 _Static_assert(sizeof(block_q8_K) == 292, "block_q8_K must be 292 bytes");
+
+/* Exact GGUF / ggml Q8_0 block layout (34 bytes per 32 weights). */
+typedef struct {
+    uint16_t d;                    /* fp16 block scale */
+    int8_t   qs[QK8_0];            /* 32 signed int8 quants in [-128, 127] */
+} block_q8_0;
+
+_Static_assert(sizeof(block_q8_0) == 34, "block_q8_0 must be 34 bytes");
+
+/* Float32-scaled Q8_0 activation block (36 bytes per 32 floats).
+ * Keeps an fp32 scale to avoid fp16 rounding loss on activations while
+ * performing exact int8 x int8 dot products against block_q8_0 weights. */
+typedef struct {
+    float  d;                      /* block scale: x_i ~= d * qs[i] */
+    int8_t qs[QK8_0];              /* 32 signed int8 activations in [-127, 127] */
+} block_q8_0_act;
+
+_Static_assert(sizeof(block_q8_0_act) == 36, "block_q8_0_act must be 36 bytes");
 
 /* Portable exact IEEE-754 binary16 -> binary32 conversion. */
 static inline float fp16_to_fp32_scalar(uint16_t h) {
@@ -93,11 +112,20 @@ typedef void (*q4_k_q8_k_matvec_fn)(const block_q4_K *w, const block_q8_K *x,
 typedef void (*q4_k_q8_k_matmul_fn)(const block_q4_K *w, const block_q8_K *x,
                                     float *y, int t, int m, int k);
 
+typedef void (*quantize_row_q8_0_fn)(const float *x, block_q8_0_act *y, int k);
+typedef void (*q8_0_matvec_fn)(const block_q8_0 *w, const block_q8_0_act *x,
+                               float *y, int m, int k);
+typedef void (*q8_0_matmul_fn)(const block_q8_0 *w, const block_q8_0_act *x,
+                               float *y, int t, int m, int k);
+
 typedef struct {
     const char          *name;
     quantize_row_q8_k_fn quantize_row_q8_k;
     q4_k_q8_k_matvec_fn  matvec;
     q4_k_q8_k_matmul_fn  matmul;
+    quantize_row_q8_0_fn quantize_row_q8_0;
+    q8_0_matvec_fn       q8_0_matvec;
+    q8_0_matmul_fn       q8_0_matmul;
 } q4k_backend_t;
 
 /* Always-available portable scalar backend. */
@@ -122,6 +150,15 @@ void qwen4_q4_k_q8_k_matmul(const void *w_q4k, const block_q8_K *x_q8k,
 void qwen4_q4_k_matmul_f32(const void *w_q4k, const float *x_f32,
                            float *y_f32, int t, int m, int k);
 void qwen4_swiglu_q4_k(const float *x_f32,
+                       const void *w_gate, const void *w_up, const void *w_down,
+                       float *out_f32, int t, int m, int k);
+
+void qwen4_quantize_row_q8_0(const float *x, block_q8_0_act *y, int k);
+void qwen4_q8_0_q8_0_matmul(const void *w_q8_0, const block_q8_0_act *x_q8_0,
+                            float *y_f32, int t, int m, int k);
+void qwen4_q8_0_matmul_f32(const void *w_q8_0, const float *x_f32,
+                           float *y_f32, int t, int m, int k);
+void qwen4_swiglu_q8_0(const float *x_f32,
                        const void *w_gate, const void *w_up, const void *w_down,
                        float *out_f32, int t, int m, int k);
 

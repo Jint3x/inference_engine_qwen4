@@ -384,7 +384,7 @@ def check_store(model, store, rng):
 @need_model
 @pytest.mark.parametrize("budget", [0, 300_000_000, 1_500_000_000])
 def test_weight_store(model, budget):
-    store = WeightStore(model, budget)
+    store = WeightStore(model, budget, quantized_dense=False)
     try:
         check_store(model, store, np.random.default_rng(budget))
         if budget == 0:
@@ -459,7 +459,7 @@ def test_slow_experts_and_engram(model):
 @slow
 @need_model
 def test_slow_weight_store_default_budget(model):
-    store = WeightStore(model, DEFAULT_BUDGET)
+    store = WeightStore(model, DEFAULT_BUDGET, quantized_dense=False)
     try:
         check_store(model, store, np.random.default_rng(10))
         assert OUTPUT in store.resident                            # everything fits in 10 GB
