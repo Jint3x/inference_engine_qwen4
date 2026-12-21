@@ -128,7 +128,8 @@ def dequantize(raw, type_name: str, dims) -> np.ndarray:
     """
     dims = tuple(int(x) for x in dims)
     nbytes = row_nbytes(type_name, dims[0]) * prod(dims[1:])      # checks type and blocks
-    raw = memoryview(raw).cast("B")
+    mv = memoryview(raw)
+    raw = memoryview(b"") if mv.nbytes == 0 else mv.cast("B")
     if raw.nbytes != nbytes:
         raise ValueError(f"{type_name} tensor with dims {dims} needs {nbytes} bytes, got {raw.nbytes}")
     shape = dims[::-1]
@@ -160,11 +161,14 @@ def take_rows(raw, type_name: str, dims, ids) -> np.ndarray:
         raise ValueError(f"dims {tuple(dims)}: take_rows() needs a 2-D tensor")
     row_len, n_rows = (int(x) for x in dims)
     nb = row_nbytes(type_name, row_len)
-    raw = memoryview(raw).cast("B")
+    mv = memoryview(raw)
+    raw = memoryview(b"") if mv.nbytes == 0 else mv.cast("B")
     if raw.nbytes != nb * n_rows:
         raise ValueError(f"{type_name} tensor with dims {tuple(dims)} needs {nb * n_rows} bytes, "
                          f"got {raw.nbytes}")
     ids = check_ids(ids, n_rows)
+    if ids.size == 0:
+        return np.empty((*ids.shape, row_len), dtype=np.float32)
     table = np.frombuffer(raw, dtype=np.uint8).reshape(n_rows, nb)  # a view, nothing read yet
     picked = table[ids.ravel()]                                     # copies just these rows
     return dequantize(picked, type_name, (row_len, ids.size)).reshape(*ids.shape, row_len)
@@ -181,6 +185,51 @@ def check_ids(ids, n_rows: int) -> np.ndarray:
     return ids
 
 
+def read_rows(model, name: str, ids) -> np.ndarray:
+    """Rows `ids` of a 2-D tensor on `model` -> float32 (*ids.shape, row_len).
+
+    When `model` supports `pread_ranges`/`pread`, deduplicates and sorts row IDs
+    so disk reads happen in ascending file-offset order with contiguous runs
+    coalesced and parallelized, dequantizes each unique row once, and scatters
+    back to `(*ids.shape, row_len)`. Bit-identical to `take_rows(model.raw(name), ...)`.
+    """
+    t = model.tensors[name]
+    if len(t.dims) != 2:
+        raise ValueError(f"{name} has dims {t.dims}; rows() needs a 2-D tensor")
+    row_len, n_rows = (int(x) for x in t.dims)
+    nb = row_nbytes(t.type_name, row_len)
+    if t.nbytes != nb * n_rows:
+        raise ValueError(f"{t.type_name} tensor with dims {tuple(t.dims)} needs {nb * n_rows} bytes, "
+                         f"got {t.nbytes}")
+    ids = check_ids(ids, n_rows)
+    if not hasattr(model, "pread_ranges") and not hasattr(model, "pread"):
+        return take_rows(model.raw(name), t.type_name, t.dims, ids)
+    if ids.size == 0:
+        return np.empty((*ids.shape, row_len), dtype=np.float32)
+
+    flat = ids.ravel()
+    unique_ids, inv = np.unique(flat, return_inverse=True)   # sorted ascending -> sorted file offsets
+    n_unique = int(unique_ids.size)
+    if hasattr(model, "pread_ranges"):
+        ranges = [(int(r) * nb, nb) for r in unique_ids]
+        parts = model.pread_ranges(name, ranges)
+        if n_unique == 1:
+            buf = parts[0]
+        else:
+            buf = np.empty((n_unique, nb), dtype=np.uint8)
+            for i, part in enumerate(parts):
+                buf[i] = part
+    elif n_unique == 1:
+        buf = model.pread(name, int(unique_ids[0]) * nb, nb)
+    else:
+        buf = np.empty((n_unique, nb), dtype=np.uint8)
+        for i, r in enumerate(unique_ids):
+            buf[i] = model.pread(name, int(r) * nb, nb)
+
+    uniq_f32 = dequantize(buf, t.type_name, (row_len, n_unique))
+    return uniq_f32[inv].reshape(*ids.shape, row_len)
+
+
 def rows(model, name: str, start: int, stop: int) -> np.ndarray:
     """Rows start..stop-1 of a 2-D tensor -> float32 (stop - start, row_len). Reads only those bytes."""
     t = model.tensors[name]
@@ -190,7 +239,11 @@ def rows(model, name: str, start: int, stop: int) -> np.ndarray:
     if not 0 <= start <= stop <= n_rows:
         raise IndexError(f"rows {start}..{stop} out of range for {name} ({n_rows} rows)")
     nb = row_nbytes(t.type_name, row_len)
-    return dequantize(model.raw(name)[start * nb:stop * nb], t.type_name, (row_len, stop - start))
+    if hasattr(model, "pread"):
+        raw = model.pread(name, start * nb, (stop - start) * nb)
+    else:
+        raw = model.raw(name)[start * nb:stop * nb]
+    return dequantize(raw, t.type_name, (row_len, stop - start))
 
 
 def expert(model, name: str, e: int) -> np.ndarray:
@@ -207,4 +260,8 @@ def expert(model, name: str, e: int) -> np.ndarray:
         raise IndexError(f"expert {e} out of range for {name} ({n_experts} experts)")
     nb = row_nbytes(t.type_name, cols) * n_rows
     assert nb * n_experts == t.nbytes, name
-    return dequantize(model.raw(name)[e * nb:(e + 1) * nb], t.type_name, (cols, n_rows))
+    if hasattr(model, "pread"):
+        raw = model.pread(name, e * nb, nb)
+    else:
+        raw = model.raw(name)[e * nb:(e + 1) * nb]
+    return dequantize(raw, t.type_name, (cols, n_rows))
