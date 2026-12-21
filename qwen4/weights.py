@@ -155,7 +155,9 @@ class WeightStore:
             raise ValueError(f"{name} has dims {t.dims}; rows() needs a 2-D tensor")
         if name in self.resident:
             return self.resident[name][dequant.check_ids(ids, t.dims[1])]
-        return dequant.take_rows(self._source(name), t.type_name, t.dims, ids)
+        if name in self.packed:
+            return dequant.take_rows(self.packed[name], t.type_name, t.dims, ids)
+        return dequant.read_rows(self.model, name, ids)
 
     def expert(self, name: str, e: int) -> np.ndarray:
         """Routed expert `e` of `blk.N.ffn_{gate,up,down}_exps.weight`, read from the file."""
@@ -168,6 +170,20 @@ class WeightStore:
         if kind(name) != "routed_expert":
             raise ValueError(f"{name} is not a routed expert tensor")
         return _expert_raw(self.model, name, e)
+
+    def fetch_experts_raw(
+        self, names, expert_ids
+    ) -> dict[int, tuple[tuple[memoryview, str, tuple[int, int]], ...]]:
+        """Batch-read raw quantized bytes for `expert_ids` across routed expert tensors `names`.
+
+        Sorts all reads by (shard, file offset) and issues concurrent bulk os.pread
+        calls when supported by `self.model`. Returns `{e: ((raw, type, shape), ...)}`.
+        """
+        names = tuple(names)
+        for name in names:
+            if kind(name) != "routed_expert":
+                raise ValueError(f"{name} is not a routed expert tensor")
+        return _fetch_experts_raw(self.model, names, expert_ids)
 
     @property
     def resident_bytes(self) -> int:
@@ -194,8 +210,8 @@ class WeightStore:
         return "\n".join(lines)
 
 
-def _expert_raw(model, name: str, e: int) -> tuple[memoryview, str, tuple[int, int]]:
-    """Zero-copy byte slice of expert `e` out of a 3-D expert tensor."""
+def _expert_slice_info(model, name: str, e: int) -> tuple[int, int, str, tuple[int, int]]:
+    """Validate and return (rel_offset, nbytes, type_name, (n_rows, cols)) for expert `e`."""
     t = model.tensors[name]
     if len(t.dims) != 3:
         raise ValueError(f"{name} has dims {t.dims}; expert_raw() needs a 3-D expert tensor")
@@ -204,7 +220,75 @@ def _expert_raw(model, name: str, e: int) -> tuple[memoryview, str, tuple[int, i
         raise IndexError(f"expert {e} out of range for {name} ({n_experts} experts)")
     nb = dequant.row_nbytes(t.type_name, cols) * n_rows
     assert nb * n_experts == t.nbytes, name
-    return model.raw(name)[e * nb:(e + 1) * nb], t.type_name, (n_rows, cols)
+    return e * nb, nb, t.type_name, (n_rows, cols)
+
+
+def _expert_raw(model, name: str, e: int) -> tuple[memoryview, str, tuple[int, int]]:
+    """Raw quantized bytes of expert `e` out of a 3-D expert tensor (via pread when available)."""
+    rel_offset, nb, type_name, shape = _expert_slice_info(model, name, e)
+    if hasattr(model, "pread"):
+        raw = memoryview(model.pread(name, rel_offset, nb))
+    else:
+        raw = model.raw(name)[rel_offset:rel_offset + nb]
+    return raw, type_name, shape
+
+
+def _fetch_experts_raw(
+    model, names: tuple[str, ...], expert_ids
+) -> dict[int, tuple[tuple[memoryview, str, tuple[int, int]], ...]]:
+    """Batch-read all `(name, e)` expert slices sorted by `(shard, file_offset)`."""
+    unique_e = sorted({int(e) for e in expert_ids})
+    if not unique_e:
+        for name in names:
+            t = model.tensors[name]
+            if len(t.dims) != 3:
+                raise ValueError(f"{name} has dims {t.dims}; expert_raw() needs a 3-D expert tensor")
+        return {}
+
+    meta: list[tuple[str, int, str, tuple[int, int]]] = []
+    for name in names:
+        _, nb, type_name, shape = _expert_slice_info(model, name, unique_e[0])
+        if len(unique_e) > 1:
+            _expert_slice_info(model, name, unique_e[-1])
+        meta.append((name, nb, type_name, shape))
+
+    requests: list[tuple[str, int, int]] = [
+        (name, e * nb, nb)
+        for e in unique_e
+        for name, nb, _, _ in meta
+    ]
+
+    if hasattr(model, "pread_batch"):
+        buffers = model.pread_batch(requests)
+        views = [memoryview(b) for b in buffers]
+    elif hasattr(model, "pread"):
+        order = sorted(
+            range(len(requests)),
+            key=lambda i: (
+                model.tensors[requests[i][0]].shard,
+                model.tensors[requests[i][0]].offset + requests[i][1],
+            ),
+        )
+        views_opt: list[memoryview | None] = [None] * len(requests)
+        for i in order:
+            name, rel_off, nb = requests[i]
+            views_opt[i] = memoryview(model.pread(name, rel_off, nb))
+        views = views_opt  # type: ignore[assignment]
+    else:
+        views = [
+            model.raw(name)[rel_off:rel_off + nb]
+            for name, rel_off, nb in requests
+        ]
+
+    n_names = len(meta)
+    out: dict[int, tuple[tuple[memoryview, str, tuple[int, int]], ...]] = {}
+    for ei_pos, e in enumerate(unique_e):
+        base = ei_pos * n_names
+        out[e] = tuple(
+            (views[base + j], meta[j][2], meta[j][3])
+            for j in range(n_names)
+        )
+    return out
 
 
 class OnDemandWeights:
@@ -237,11 +321,15 @@ class OnDemandWeights:
         return self.model.raw(name), t.type_name, (n_rows, cols)
 
     def rows(self, name: str, ids) -> np.ndarray:
-        t = self.model.tensors[name]
-        return dequant.take_rows(self.model.raw(name), t.type_name, t.dims, ids)
+        return dequant.read_rows(self.model, name, ids)
 
     def expert(self, name: str, e: int) -> np.ndarray:
         return dequant.expert(self.model, name, e)
 
     def expert_raw(self, name: str, e: int) -> tuple[memoryview, str, tuple[int, int]]:
         return _expert_raw(self.model, name, e)
+
+    def fetch_experts_raw(
+        self, names, expert_ids
+    ) -> dict[int, tuple[tuple[memoryview, str, tuple[int, int]], ...]]:
+        return _fetch_experts_raw(self.model, tuple(names), expert_ids)

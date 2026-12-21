@@ -322,16 +322,46 @@ def moe_block(x: np.ndarray, layer: int, weights, top_k: int = 8, norm_topk: boo
     idx, w = route(x, weights.get(p + "ffn_gate_inp.weight"), top_k, norm_topk)
 
     out = np.zeros_like(x)
-    for e in np.unique(idx):                                     # each chosen expert once
+    chosen = np.unique(idx)
+    exp_names = (p + "ffn_gate_exps.weight", p + "ffn_up_exps.weight", p + "ffn_down_exps.weight")
+    fetch = getattr(weights, "fetch_experts_raw", None)
+    prefetched = fetch(exp_names, chosen) if fetch is not None else None
+    if prefetched is not None:
+        import os
+        from . import dequant, kernels
+        can_kernel = (
+            use_kernels
+            and os.environ.get("QWEN4_DISABLE_KERNELS") != "1"
+            and kernels.is_available()
+        )
+    for e in chosen:                                             # each chosen expert once
         ei = int(e)
         tok, slot = np.nonzero(idx == e)                         # which tokens picked e, at which rank
         xt = x[tok]
-        y = _try_swiglu_q4_k(xt, p, ei, weights) if use_kernels else None
-        if y is None:
-            y = swiglu(xt,
-                       weights.expert(p + "ffn_gate_exps.weight", ei),
-                       weights.expert(p + "ffn_up_exps.weight", ei),
-                       weights.expert(p + "ffn_down_exps.weight", ei))
+        if prefetched is not None:
+            (g_raw, g_type, g_shape), (u_raw, u_type, u_shape), (d_raw, d_type, d_shape) = prefetched[ei]
+            inter_dim, hidden_dim = g_shape
+            if (
+                can_kernel
+                and g_type == "Q4_K" and u_type == "Q4_K" and d_type == "Q4_K"
+                and u_shape == (inter_dim, hidden_dim) and d_shape == (hidden_dim, inter_dim)
+                and hidden_dim % kernels.QK_K == 0 and inter_dim % kernels.QK_K == 0
+            ):
+                y = kernels.swiglu_q4_k(xt, g_raw, u_raw, d_raw, inter_dim, hidden_dim)
+            else:
+                y = swiglu(
+                    xt,
+                    dequant.dequantize(g_raw, g_type, (g_shape[1], g_shape[0])),
+                    dequant.dequantize(u_raw, u_type, (u_shape[1], u_shape[0])),
+                    dequant.dequantize(d_raw, d_type, (d_shape[1], d_shape[0])),
+                )
+        else:
+            y = _try_swiglu_q4_k(xt, p, ei, weights) if use_kernels else None
+            if y is None:
+                y = swiglu(xt,
+                           weights.expert(p + "ffn_gate_exps.weight", ei),
+                           weights.expert(p + "ffn_up_exps.weight", ei),
+                           weights.expert(p + "ffn_down_exps.weight", ei))
         # a token appears at most once per expert (top-k ids are distinct), so += is safe
         out[tok] += y * w[tok, slot][:, None]
     return out + shared
